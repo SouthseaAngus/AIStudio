@@ -63,7 +63,16 @@ Drag photos onto the grid, paste them (⌘V), or click **+** to choose files. Ea
 
 Write what you want in the **Prompt** box. See *Writing a good prompt* below; this matters more than anything else.
 
-### 4. Pick a shape
+### 4. Pick a type (optional)
+
+Leave **Type** on *As written* to use your prompt exactly as you typed it, or pick one of AIStudio's image types to render the whole picture in that look. Two are made for this:
+
+- **Wool:** everything, subject and surroundings, hand-knitted from chunky wool, with visible stitches.
+- **Collage:** everything built from cut and torn pieces of coloured paper.
+
+The type wraps your prompt in its own wording; the result's details show which type was used, and **Reuse settings** brings it back. The list is read from `~/AIStudio/config.yaml` (`styles.types`), so a type added there appears after a page reload.
+
+### 5. Pick a shape
 
 | Shape | Size | Good for |
 |---|---|---|
@@ -72,7 +81,7 @@ Write what you want in the **Prompt** box. See *Writing a good prompt* below; th
 | Square | 1248 × 1248 | social media, icons |
 | Wide | 1792 × 1008 | panoramas, 16:9 screens |
 
-### 5. Click Generate
+### 6. Click Generate
 
 The status panel shows what's happening and how long it's taken, and the bar fills as it works. When it's done, the picture appears in the viewer and in **Recent runs** below.
 

@@ -307,13 +307,35 @@ styles:
     felt_art:
       family: art
       description: "Handmade needle-felted wool scene"
-      choose_when: "felt, felted, needle felt, wool figures, woollen, handmade craft, soft toy scene"
+      choose_when: "felt, felted, needle felt, felt dolls, handmade craft, soft toy scene (knitted wool is the wool type)"
       prompt: "needle-felted wool scene of X, fuzzy wool fibre texture on every surface, rounded handmade doll-like figures with simple black bead eyes and rosy cheeks, soft even studio light, cosy miniature craft diorama"
       avoid: "photograph of real people, smooth plastic, glossy surfaces, drawn lines, text"
       workflow: square
       model: highest_quality
       cfg: 3.5
       example: "two women friends as felt dolls sharing lemonade at a cafe table"
+
+    wool:
+      family: art
+      description: "Everything hand-knitted from wool"
+      choose_when: "knitted, knitting, knit, wool, woollen, yarn, crochet, made of wool, everything knitted"
+      prompt: "hand-knitted wool scene of X, everything knitted from chunky wool yarn, every object, figure, building, plant, sky and ground made of knitted fabric with visible stockinette stitches, ribbing and cable knit, soft fuzzy fibres and loose yarn ends, cosy colours, soft even studio light, handmade knitted miniature world"
+      avoid: "photograph of real materials, smooth plastic, glossy surfaces, felt, drawn lines, painted texture, text"
+      workflow: landscape
+      model: highest_quality
+      cfg: 3.5
+      example: "a black Labrador, white poodle and a pug knitted from wool"
+
+    collage:
+      family: art
+      description: "Everything made from cut and torn coloured paper"
+      choose_when: "collage, paper collage, cut paper, torn paper, papercraft, construction paper, made of paper"
+      prompt: "paper collage of X, everything made from cut and torn pieces of coloured paper layered on top of each other, flat bold shapes with crisp scissor-cut edges and soft torn white-fibred edges, visible paper grain, small cast shadows between layers, the sky and the whole background also built from overlapping layers of coloured paper, no bare backing card showing anywhere, simplified forms, bright handmade palette"
+      avoid: "photograph, 3D render, gradients, smooth airbrushed shading, painted brushstrokes, fine line drawing, plain empty background, text"
+      workflow: landscape
+      model: highest_quality
+      cfg: 3.5
+      example: "a lighthouse on a rocky headland with sailing boats, as a cut-paper collage"
 
     anime_portrait:
       family: art

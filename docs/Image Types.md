@@ -1,6 +1,6 @@
 # AIStudio Image Types
 
-AIStudio can produce **22 types of image**. Each type is defined once, in the `styles.types` section of `config.yaml`, and that one definition drives everything: the catalogue the orchestrator LLM chooses from, how it writes the prompt, the shape and model used, the FLUX guidance, the negative prompt and the safety checks applied afterwards.
+AIStudio can produce **24 types of image**. Each type is defined once, in the `styles.types` section of `config.yaml`, and that one definition drives everything: the catalogue the orchestrator LLM chooses from, how it writes the prompt, the shape and model used, the FLUX guidance, the negative prompt and the safety checks applied afterwards.
 
 This document is generated from `config.yaml`, and every example image is a real AIStudio run from your Output folder, shown with the request and the prompt that produced it. Regenerate it after changing a type or making better examples (see *Keeping this document current* at the end).
 
@@ -43,7 +43,7 @@ Every type belongs to a family, which sets the vocabulary the LLM is allowed to 
 |---|---|---|
 | Photographic | `photo`, `portrait`, `landscape`, `architecture`, `monochrome`, `cinematic` | Photographic language welcome: light, lens, depth of field. |
 | Graphic | `clipart`, `logo`, `icon`, `pixel_art`, `vintage_poster` | No photographic language at all; named colours are honoured; fixed backgrounds where set. |
-| Art and illustration | `illustration`, `watercolour`, `oil_painting`, `impressionism`, `pencil_sketch`, `scribble`, `line_art`, `storybook`, `felt_art`, `anime_portrait`, `3d_render` | Describe medium and technique; no photographic language. |
+| Art and illustration | `illustration`, `watercolour`, `oil_painting`, `impressionism`, `pencil_sketch`, `scribble`, `line_art`, `storybook`, `felt_art`, `wool`, `collage`, `anime_portrait`, `3d_render` | Describe medium and technique; no photographic language. |
 
 ## Quick reference
 
@@ -69,6 +69,8 @@ Every type belongs to a family, which sets the vocabulary the LLM is allowed to 
 | [`line_art`](#line_art) | Clean black ink outlines, colouring-book style | square (fixed), 1152x1152 | highest_quality | 4.0 |
 | [`storybook`](#storybook) | Warm children's picture-book illustration | landscape, 1536x1024 | highest_quality | 3.5 |
 | [`felt_art`](#felt_art) | Handmade needle-felted wool scene | square, 1152x1152 | highest_quality | 3.5 |
+| [`wool`](#wool) | Everything hand-knitted from wool | landscape, 1536x1024 | highest_quality | 3.5 |
+| [`collage`](#collage) | Everything made from cut and torn coloured paper | landscape, 1536x1024 | highest_quality | 3.5 |
 | [`anime_portrait`](#anime_portrait) | Retro anime character portrait | portrait, 1024x1536 | highest_quality | 3.5 |
 | [`3d_render`](#3d_render) | Polished 3D render or isometric scene | square, 1152x1152 | highest_quality | 3.5 |
 
@@ -636,7 +638,7 @@ Prompt the orchestrator wrote:
 
 ### `felt_art`
 
-**Handmade needle-felted wool scene.** Chosen when: felt, felted, needle felt, wool figures, woollen, handmade craft, soft toy scene.
+**Handmade needle-felted wool scene.** Chosen when: felt, felted, needle felt, felt dolls, handmade craft, soft toy scene (knitted wool is the wool type).
 
 | Setting | Value |
 |---|---|
@@ -662,6 +664,64 @@ python controller.py "two women friends as felt dolls sharing lemonade at a cafe
 Prompt the orchestrator wrote:
 
 > needle-felted wool scene of two female friends sharing lemonade at a cafe table, fuzzy wool fibre texture on every surface, rounded handmade doll-like figures with simple black bead eyes and rosy cheeks, soft even studio light, cosy miniature craft diorama
+
+### `wool`
+
+**Everything hand-knitted from wool.** Chosen when: knitted, knitting, knit, wool, woollen, yarn, crochet, made of wool, everything knitted.
+
+| Setting | Value |
+|---|---|
+| Workflow | `landscape` (1536x1024) |
+| Model | `highest_quality` |
+| FLUX guidance | 3.5 |
+| Always avoided | photograph of real materials, smooth plastic, glossy surfaces, felt, drawn lines, painted texture, text |
+
+**Prompt pattern** (X is your subject):
+
+> hand-knitted wool scene of X, everything knitted from chunky wool yarn, every object, figure, building, plant, sky and ground made of knitted fabric with visible stockinette stitches, ribbing and cable knit, soft fuzzy fibres and loose yarn ends, cosy colours, soft even studio light, handmade knitted miniature world
+
+**Example**
+
+```zsh
+python controller.py "a black Labrador, white poodle and a pug knitted from wool"
+```
+
+![wool example: a black Labrador, white poodle and a pug knitted from wool](images/wool.jpg)
+
+<sub>`flux2_reference` · 30 steps · seed 3756629240 · 1292 s · Output/2026/11/2026-11-07 Woollen dogs</sub>
+
+Prompt the orchestrator wrote:
+
+> a black Labrador, white poodle and a pug knitted from wool
+
+### `collage`
+
+**Everything made from cut and torn coloured paper.** Chosen when: collage, paper collage, cut paper, torn paper, papercraft, construction paper, made of paper.
+
+| Setting | Value |
+|---|---|
+| Workflow | `landscape` (1536x1024) |
+| Model | `highest_quality` |
+| FLUX guidance | 3.5 |
+| Always avoided | photograph, 3D render, gradients, smooth airbrushed shading, painted brushstrokes, fine line drawing, plain empty background, text |
+
+**Prompt pattern** (X is your subject):
+
+> paper collage of X, everything made from cut and torn pieces of coloured paper layered on top of each other, flat bold shapes with crisp scissor-cut edges and soft torn white-fibred edges, visible paper grain, small cast shadows between layers, the sky and the whole background also built from overlapping layers of coloured paper, no bare backing card showing anywhere, simplified forms, bright handmade palette
+
+**Example**
+
+```zsh
+python controller.py "a lighthouse on a rocky headland with sailing boats, as a cut-paper collage"
+```
+
+![collage example: a lighthouse on a rocky headland with sailing boats, as a cut-paper collage](images/collage.jpg)
+
+<sub>`highest_quality` · 30 steps · seed 3805926318 · 205 s · Output/2026/11/2026-11-07 Lighthouse Paper Collage</sub>
+
+Prompt the orchestrator wrote:
+
+> paper collage of a lighthouse on a rocky headland with sailing boats, everything made from cut and torn pieces of coloured paper layered on top of each other, flat bold shapes with crisp scissor-cut edges and soft torn white-fibred edges, visible paper grain, small cast shadows between layers, the sky and the whole background also built from overlapping layers of coloured paper, no bare backing card showing anywhere, simplified forms, bright handmade palette
 
 ### `anime_portrait`
 

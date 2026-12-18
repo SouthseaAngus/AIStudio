@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
+import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
@@ -56,6 +57,7 @@ MAX_BODY = 400 * 1024 * 1024
 MAX_BATCH = 10              # jobs waiting in the batch queue
 MAX_BATCH_IMAGES = 4        # images per batch job
 QUEUE_ROOT = OUTPUT_ROOT / ".refstudio-queue"
+CONFIG = HERE.parents[1] / "config.yaml"   # AIStudio's image types live under styles.types
 
 FLUX2_UNET = os.environ.get("REFSTUDIO_UNET", "flux2-dev-Q6_K.gguf")
 FLUX2_TE = "mistral_3_small_flux2_bf16.safetensors"
@@ -84,6 +86,35 @@ def now():
 def safe_name(s, fallback="Untitled", limit=60):
     s = re.sub(r"[^A-Za-z0-9 \-_'&,()]", "", str(s or "")).strip()
     return (s[:limit].strip() or fallback)
+
+
+def load_types():
+    """AIStudio's image types from config.yaml, read fresh each time so a newly
+    added or retuned type shows up without restarting RefStudio."""
+    try:
+        types = yaml.safe_load(CONFIG.read_text())["styles"]["types"]
+    except (OSError, KeyError, TypeError, yaml.YAMLError):
+        return {}
+    return {k: v for k, v in types.items() if isinstance(v, dict) and v.get("prompt")}
+
+
+def type_label(key):
+    return key.replace("_", " ").strip().capitalize()
+
+
+def apply_type(prompt, key):
+    """Wrap the user's prompt in the type's pattern ("knitted wool scene of X, ...").
+    No type, or one that has since been removed: the prompt as written."""
+    st = load_types().get(key) if key else None
+    if not st:
+        return prompt
+    pattern = st["prompt"]
+    if not re.search(r"\bX\b", pattern):
+        return f"{prompt}, {pattern}"
+    subject = prompt.rstrip(" .,")
+    if subject[:1].isupper() and subject[1:2].islower():   # "The tower..." reads as "...of the tower..."
+        subject = subject[0].lower() + subject[1:]
+    return re.sub(r"\bX\b", lambda _m: subject, pattern, count=1)
 
 
 def ref_megapixels(n):
@@ -297,6 +328,9 @@ def run_job(job, req):
     try:
         run_dir = Path(job["run_dir"])
         job_log(job, f"Prompt received: {req['prompt']}")
+        positive = req.get("positive") or req["prompt"]
+        if req.get("style"):
+            job_log(job, f"Type: {type_label(req['style'])}")
         ref_paths = sorted((run_dir / "references").iterdir())
         ensure_comfy(job)
         if req["unload_ollama"]:
@@ -308,7 +342,7 @@ def run_job(job, req):
         per_image = []
         for i in range(req["count"]):
             seed = (req["seed"] + i) % (2**32)
-            graph = graph_flux2(names, req["prompt"], seed, req["steps"], req["guidance"], w, h,
+            graph = graph_flux2(names, positive, seed, req["steps"], req["guidance"], w, h,
                                 f"refstudio/{safe_name(req['label'])}")
             preflight(graph, info)
             if i == 0:
@@ -376,9 +410,9 @@ def write_metadata(run_dir, req, per_image, n_refs, started, finished, status, e
         "error": error,
         "title": req["label"],
         "user_prompt": req["prompt"],
-        "positive": req["prompt"],
+        "positive": req.get("positive") or req["prompt"],
         "negative": "",
-        "style": None,
+        "style": req.get("style") or None,
         "workflow": "flux2_reference",
         "model_capability": "flux2_reference",
         "checkpoint": FLUX2_UNET,
@@ -399,7 +433,7 @@ def write_metadata(run_dir, req, per_image, n_refs, started, finished, status, e
     }
     (run_dir / "Metadata.json").write_text(json.dumps(meta, indent=2))
     (run_dir / "Prompt.json").write_text(json.dumps({
-        "title": req["label"], "positive": req["prompt"], "steps": req["steps"],
+        "title": req["label"], "positive": req.get("positive") or req["prompt"], "steps": req["steps"],
         "cfg": req["guidance"], "width": w, "height": h}, indent=2))
 
 
@@ -413,6 +447,9 @@ def parse_request(body, max_count=8):
     if len(refs) > MAX_REFS:
         raise ValueError(f"At most {MAX_REFS} reference images.")
     shape = body.get("shape") if body.get("shape") in SHAPES else "landscape"
+    style = str(body.get("style") or "").strip()
+    if style and style not in load_types():
+        raise ValueError(f"Unknown type '{style}'.")
     try:
         steps = min(max(int(body.get("steps") or 28), 4), 60)
         guidance = min(max(float(body.get("guidance") or 4.0), 1.0), 10.0)
@@ -421,7 +458,8 @@ def parse_request(body, max_count=8):
     except (TypeError, ValueError):
         raise ValueError("Steps, guidance, count and seed must be numbers.")
     req = {"label": label, "prompt": prompt, "shape": shape, "steps": steps, "guidance": guidance,
-           "count": count, "seed": seed % (2**32), "unload_ollama": bool(body.get("unload_ollama", True))}
+           "count": count, "seed": seed % (2**32), "unload_ollama": bool(body.get("unload_ollama", True)),
+           "style": style, "positive": apply_type(prompt, style)}
     files = []
     for i, ref in enumerate(refs, 1):
         data = str(ref.get("data", ""))
@@ -564,7 +602,7 @@ def public_batch():
         refs = QUEUE_ROOT / it["id"] / "references"
         names = sorted(p.name for p in refs.iterdir()) if refs.is_dir() else []
         items.append({"id": it["id"], "label": r["label"], "prompt": r["prompt"], "shape": r["shape"],
-                      "count": r["count"], "steps": r["steps"], "refs": len(names),
+                      "style": r.get("style") or "", "count": r["count"], "steps": r["steps"], "refs": len(names),
                       "thumb": f"/queue/{it['id']}/references/{quote(names[0])}" if names else None,
                       "job": it.get("job")})
     return {"items": items, "running": BATCH["running"], "stopping": BATCH["stop"],
@@ -603,7 +641,7 @@ def run_info(d, m):
     return {
         "folder": d.relative_to(OUTPUT_ROOT).as_posix(),
         "label": m.get("title"), "prompt": m.get("user_prompt"),
-        "shape": m.get("shape"), "steps": m.get("steps"), "guidance": m.get("cfg"),
+        "style": m.get("style") or "", "shape": m.get("shape"), "steps": m.get("steps"), "guidance": m.get("cfg"),
         "seed": m.get("seed"), "finished": m.get("generation_finished"),
         "seconds_per_image": round((m.get("generation_seconds") or 0) / max(len(m.get("images") or [1]), 1)),
         "images": [rel_url(d / p["file"]) for p in imgs],
@@ -627,7 +665,7 @@ def run_details(folder):
         return None
     r = job["req"]
     files = sorted(d.glob("Image_*.png"))
-    return run_info(d, {"title": r["label"], "user_prompt": r["prompt"], "shape": r["shape"],
+    return run_info(d, {"title": r["label"], "user_prompt": r["prompt"], "style": r.get("style"), "shape": r["shape"],
                         "steps": r["steps"], "cfg": r["guidance"], "seed": r["seed"],
                         "images": [{"file": f.name, "seed": (r["seed"] + i) % (2**32)}
                                    for i, f in enumerate(files)]})
@@ -667,7 +705,10 @@ class Handler(BaseHTTPRequestHandler):
                                     "batch": public_batch(),
                                     "max_refs": MAX_REFS, "documented_refs": DOCUMENTED_REFS,
                                     "shapes": {k: list(v) for k, v in SHAPES.items()},
-                                    "ref_budget_mp": REF_BUDGET_MP, "model": FLUX2_UNET})
+                                    "ref_budget_mp": REF_BUDGET_MP, "model": FLUX2_UNET,
+                                    "types": [{"key": k, "label": type_label(k), "family": v.get("family", ""),
+                                               "description": v.get("description", "")}
+                                              for k, v in load_types().items()]})
         if path.startswith("/api/jobs/"):
             j = JOBS.get(path.rsplit("/", 1)[-1])
             return self._send(200, public_job(j)) if j else self._send(404, {"error": "No such job"})

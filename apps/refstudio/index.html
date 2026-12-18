@@ -117,6 +117,11 @@
       <label class="f" for="prompt">Prompt</label>
       <textarea id="prompt" placeholder="Describe the new picture. Refer to the subject as 'the tower from the reference images' rather than by name."></textarea>
     </div>
+    <div class="field">
+      <label class="f" for="style">Type</label>
+      <select id="style"><option value="">As written (no type)</option></select>
+      <div class="hint" id="styleHint"></div>
+    </div>
 
     <div class="field">
       <label class="f">Reference images</label>
@@ -281,11 +286,39 @@ function setShape(v) { shape = v; [...$("shape").children].forEach(b => b.classL
 ["label", "prompt"].forEach(k => { const v = recall(k); if (v) $(k).value = v; $(k).oninput = () => store(k, $(k).value); });
 if (recall("shape")) setShape(recall("shape"));
 
+// Types come from AIStudio's config.yaml (styles.types), grouped by family.
+let TYPES = [], typesKey = "";
+const FAMILY = { photo: "Photographic", graphic: "Graphic", art: "Art and craft" };
+function typeLabel(k) { return TYPES.find(t => t.key === k)?.label || k.replace(/_/g, " "); }
+function fillTypes(types) {
+  const key = types.map(t => t.key).join(",");
+  if (key === typesKey) return;
+  typesKey = key; TYPES = types;
+  const sel = $("style"), keep = sel.value || recall("style") || "";
+  sel.innerHTML = `<option value="">As written (no type)</option>`;
+  const groups = {};
+  types.forEach(t => (groups[t.family] ||= []).push(t));
+  Object.entries(groups).forEach(([fam, list]) => {
+    const g = document.createElement("optgroup"); g.label = FAMILY[fam] || fam || "Other";
+    list.forEach(t => { const o = document.createElement("option"); o.value = t.key; o.textContent = t.label; o.title = t.description; g.appendChild(o); });
+    sel.appendChild(g);
+  });
+  setType(keep);
+}
+function setType(k) {
+  const sel = $("style");
+  sel.value = TYPES.some(t => t.key === k) ? k : "";
+  const t = TYPES.find(t => t.key === sel.value);
+  $("styleHint").textContent = t ? t.description : "Your prompt is used exactly as written.";
+  store("style", sel.value);
+}
+$("style").onchange = () => setType($("style").value);
+
 function formJob() {
   const prompt = $("prompt").value.trim();
   if (!prompt) { toast("Write a prompt first."); $("prompt").focus(); return null; }
   if (!refs.length && !confirm("No reference images: generate from the prompt alone?")) return null;
-  return { label: $("label").value, prompt, refs, shape, steps: $("steps").value,
+  return { label: $("label").value, prompt, style: $("style").value, refs, shape, steps: $("steps").value,
     guidance: $("guidance").value, count: $("count").value, seed: $("seed").value, unload_ollama: $("unload").checked };
 }
 
@@ -349,7 +382,8 @@ function renderBatch(b, force) {
     if (it.thumb) d.querySelector(".th").src = it.thumb;
     d.querySelector("b").textContent = it.label;
     const sm = d.querySelectorAll("small");
-    sm[0].textContent = `${it.refs} ref${it.refs === 1 ? "" : "s"} · ${it.count} image${it.count === 1 ? "" : "s"} · ${it.shape} · ${it.steps} steps`;
+    sm[0].textContent = `${it.refs} ref${it.refs === 1 ? "" : "s"} · ${it.count} image${it.count === 1 ? "" : "s"} · ${it.shape} · ${it.steps} steps`
+      + (it.style ? ` · ${typeLabel(it.style)}` : "");
     sm[1].textContent = it.prompt; sm[1].title = it.prompt;
     const x = d.querySelector(".x");
     if (x) x.onclick = async () => { try { renderBatch((await post("/api/batch/remove", { id: it.id })).batch); } catch (e) { toast(e.message); } };
@@ -389,6 +423,7 @@ async function poll() {
 
 async function applyStatus(s) {
   MAX_REFS = s.max_refs; DOC_REFS = s.documented_refs; BUDGET = s.ref_budget_mp;
+  if (s.types) fillTypes(s.types);
   $("comfyDot").className = "dot " + (s.comfy ? "ok" : "bad");
   $("comfyText").textContent = s.comfy ? "ComfyUI running" : "ComfyUI stopped (starts when you generate)";
   $("modelText").textContent = s.model;
@@ -425,6 +460,7 @@ function showRun(run, i, live) {
   const bits = [`<b>${esc(run.label || "")}</b>`];
   const seed = seedOf(run, i);
   if (seed != null) bits.push(`seed ${seed}`);
+  if (run.style) bits.push(typeLabel(run.style));
   if (run.steps) bits.push(`${run.steps} steps`);
   if (run.refs) bits.push(`${run.refs.length} reference${run.refs.length === 1 ? "" : "s"}`);
   if (run.seconds_per_image) bits.push(`${fmt(run.seconds_per_image)} per image`);
@@ -464,6 +500,7 @@ async function loadIntoForm(run, i, refine) {
   $("label").value = r.label || ""; $("prompt").value = r.prompt || "";
   store("label", $("label").value); store("prompt", $("prompt").value);
   if (r.shape) setShape(r.shape);
+  setType(r.style || "");
   if (r.steps) $("steps").value = r.steps;
   if (r.guidance) $("guidance").value = r.guidance;
   const seed = refine ? seedOf(r, i) : null;
