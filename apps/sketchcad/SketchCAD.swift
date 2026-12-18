@@ -27,7 +27,9 @@ struct Settings: Codable {
     var maxAttempts = 4
     var buildTimeoutSeconds = 300.0
     var improveOverhangs = true
-    var overhangLimitPercent = 3.0
+    var visualReview = true
+    var maxLookFixes = 2
+    var overhangLimitPercent = 5.0
     var bedX = 300.0
     var bedY = 300.0
     var bedZ = 300.0
@@ -330,6 +332,19 @@ func safeFileName(_ s: String) -> String {
 // MARK: - Prompts
 
 enum Prompts {
+    static let reviewer = """
+        You check 3D-printable CAD models against what the customer asked for. You are shown renderings of
+        the model (four views from all round, shaded grey-blue), sometimes with the original sketch.
+        Judge only clear, important mismatches:
+        - a feature the request names is missing or unrecognisable (e.g. asked for a scroll, there is none)
+        - the overall form is wrong for the object (e.g. a bookend must be an L: a base plate and an upright
+          plate as wide as the base, strong enough to hold books; a thin post is wrong)
+        - parts look broken, floating or randomly placed
+        Ignore colour, shading, rendering quality and small details.
+        Reply with JSON: {"matches": true or false, "problems": ["specific, buildable fix", ...]}.
+        Each problem says what is wrong and what to build instead, with rough sizes.
+        """
+
     static let sketchReader = """
         You are reading a hand-drawn sketch of a part to be modelled in CAD. Describe it precisely and plainly:
         - what the object is and its overall shape, view by view if there are several views
@@ -373,6 +388,29 @@ enum Prompts {
           few heights from base to rim (parameters such as base_radius, belly_radius, belly_height,
           neck_radius, neck_height, rim_radius), plus wall_thickness, floor_thickness, and any lobe_count,
           flute_depth (mm) and twist_deg. Not a body with a separate neck fused on.
+        - Load-bearing parts (bookends, brackets, shelves, stands) need walls and plates 4 to 8 mm thick,
+          not the 1.2 mm minimum. A bookend is an L: a base plate the books stand on and an upright,
+          about 120 mm wide, with the base reaching 80 to 120 mm under the books. The upright is a PLATE as
+          wide as the base (not a post), and its outline can carry the decoration (e.g. a curled top).
+        - Describe flat-sided parts as outlines (profiles) extruded to a thickness, plus features added on.
+          Decoration such as scrolls, swirls or motifs becomes a raised relief 1.5 to 3 mm proud of a face;
+          give its size, number of turns and line width as parameters. A "paper", "parchment" or
+          "traditional" scroll is different: a raised flat sheet with a rolled cylinder across its top and
+          bottom edges (the rolls or spindles), often with small knobs on the roll ends. Otherwise "scroll",
+          "curl" and "swirl" mean spirals: C-scrolls (one spiral) or S-scrolls (two spirals curling opposite ways), large enough to
+          read from across a room (40 to 70 mm across on a 150 mm part), line width 3 to 5 mm.
+        - Available building blocks: profile_solid (an outline extruded to a thickness), spiral_solid (a spiral
+          ribbon relief), boxes and cylinders, vessel (vases and pots), union (join into one solid). Plan the
+          part in terms of these.
+        - Model railways: 00 scale is 1:76.2 with 16.5 mm track gauge; N is 1:148 (9 mm); O is 1:43.5 (32 mm).
+          Leave at least 48 mm clear between bridge sides for 00 (26 mm for N, 90 mm for O), and a deck at
+          least 4 mm thick. A "box girder" bridge has two deep, solid-sided girders (about 25 to 40 mm high in
+          00) with top and bottom flanges and vertical stiffener ribs, either side of a deck. A "truss",
+          "lattice" or "box" (through-truss) bridge has open triangulated sides, often with sloping end posts
+          and X-bracing across the top (about 70 mm high in 00 so trains fit through). A sketch or photo
+          decides which. Span = the stated length.
+        - The steps describe the geometry only: no exporting, slicing, or filleting or chamfering every edge.
+          At most, round or bevel a few named straight edges.
         - Honour every word about looks. "Decorative", "ornate", "patterned", "fancy", "textured" and the like mean
           the plan MUST include specific decorative features, each with its own parameters, and a step for each.
           Suitable printable decoration: vertical lobes or flutes in the outline (lobe count, lobe depth),
@@ -381,7 +419,113 @@ enum Prompts {
         """
     }
 
-    static let coder = """
+    static let coder = codeInstructions
+        .replacingOccurrences(of: "<<EXAMPLE3>>", with: workedExample3)
+        .replacingOccurrences(of: "<<EXAMPLE2>>", with: workedExample2)
+        .replacingOccurrences(of: "<<EXAMPLE>>", with: workedExample)
+
+    static let workedExample3 = #"""
+            # Layout: X along the track (span), Y across the bridge, Z up. Deck on the bed at z = 0.
+            # Through truss ("box") bridge: two Pratt-truss sides with sloping end posts, X-bracing across the top,
+            # and a lattice deck.
+            L = P['span']; W = P['width']; H = P['height']; n = int(P['panels'])
+            t = P['side_thickness']; ch = P['chord']; wb = P['web']; dk = P['deck_thickness']
+            p = L / n                                  # panel length
+            zb, zt = ch / 2.0, H - ch / 2.0            # chord centre lines
+            parts = []
+
+            # Deck: a plate with a grid of openings, like a laser-cut lattice deck
+            deck = Part.makeBox(L, W, dk)
+            holes = []
+            gx, gy, bar = P['deck_cell'], P['deck_cell'], P['deck_bar']
+            nx, ny = int((L - bar) // (gx + bar)), int((W - 2 * t - bar) // (gy + bar))
+            x0 = (L - (nx * (gx + bar) + bar)) / 2.0 + bar
+            y0 = (W - (ny * (gy + bar) + bar)) / 2.0 + bar
+            for i in range(nx):
+                for j in range(ny):
+                    holes.append(Part.makeBox(gx, gy, dk + 2, App.Vector(x0 + i * (gx + bar), y0 + j * (gy + bar), -1)))
+            deck = deck.cut(holes[0].multiFuse(holes[1:])) if holes else deck
+            parts.append(deck)
+
+            # Truss sides
+            tops = []
+            for y in (t / 2.0, W - t / 2.0):
+                V = lambda x, z: App.Vector(x, y, z)
+                parts.append(strut(V(0, zb), V(L, zb), ch, t))              # bottom chord
+                parts.append(strut(V(p, zt), V(L - p, zt), ch, t))          # top chord
+                parts.append(strut(V(0, zb), V(p, zt), ch, t))              # sloping end posts
+                parts.append(strut(V(L, zb), V(L - p, zt), ch, t))
+                for i in range(1, n):                                        # verticals
+                    parts.append(strut(V(i * p, zb), V(i * p, zt), wb, t))
+                for i in range(1, n - 1):                                    # Pratt diagonals, sloping down to the centre
+                    if i < n / 2.0:
+                        parts.append(strut(V(i * p, zt), V((i + 1) * p, zb), wb, t))
+                    else:
+                        parts.append(strut(V(i * p, zb), V((i + 1) * p, zt), wb, t))
+                tops.append(y)
+
+            # Top bracing between the top chords: cross struts at panel points, X-bracing in each top panel
+            ya, yb = tops
+            for i in range(1, n):
+                parts.append(strut(App.Vector(i * p, ya, zt), App.Vector(i * p, yb, zt), wb, ch))
+            for i in range(1, n - 1):
+                parts.append(strut(App.Vector(i * p, ya, zt), App.Vector((i + 1) * p, yb, zt), wb * 0.75, ch * 0.75))
+                parts.append(strut(App.Vector(i * p, yb, zt), App.Vector((i + 1) * p, ya, zt), wb * 0.75, ch * 0.75))
+
+            shape = union(parts)
+            # trim struts' overrun at the ends and top so the bridge is exactly span x width x height
+            shape = shape.common(Part.makeBox(L, W, H))
+            f = doc.addObject('Part::Feature', 'LatticeBridge')
+            f.Shape = shape.Solids[0] if len(shape.Solids) == 1 else shape
+            result = f
+"""#
+
+    static let workedExample2 = #"""
+            # Layout: X along the track (span), Y across the bridge, Z up.
+            # Through box-girder bridge: a deck slab between two deep girders, with flanges and stiffener ribs.
+            L = P['span']; gap = P['clear_width']; gw = P['girder_width']; gh = P['girder_height']
+            dk = P['deck_thickness']; fl = P['flange_overhang']; ft = P['flange_thickness']
+            W = gap + 2 * gw
+            deck = Part.makeBox(L, W, dk, App.Vector(0, 0, 0))
+            parts = [deck]
+            for y0 in (0, W - gw):
+                # girder cross-section in the YZ plane: web block with a top and bottom flange, extruded along X
+                sec = [(y0 - fl, 0), (y0 + gw + fl, 0), (y0 + gw + fl, ft), (y0 + gw, ft), (y0 + gw, gh - ft),
+                       (y0 + gw + fl, gh - ft), (y0 + gw + fl, gh), (y0 - fl, gh), (y0 - fl, gh - ft), (y0, gh - ft),
+                       (y0, ft), (y0 - fl, ft)]
+                parts.append(profile_solid(sec, L, plane='YZ'))
+                # vertical stiffener ribs on the outer face
+                out_y = y0 - fl if y0 == 0 else y0 + gw
+                n = int(P['stiffeners'])
+                for i in range(n + 1):
+                    x = L * i / n
+                    x = min(max(x - 1.0, 0), L - 2.0)
+                    parts.append(Part.makeBox(2.0, fl + 0.5, gh, App.Vector(x, out_y if y0 == 0 else out_y - 0.5, 0)))
+            f = doc.addObject('Part::Feature', 'BoxGirderBridge')
+            f.Shape = union(parts)
+            result = f
+"""#
+
+    static let workedExample = #"""
+            # Layout: upright plate in the YZ plane at x = 0..t, width along Y (0..W), height up Z.
+            # Base plate runs along +X under the books. Decoration sits on the upright's outer face (x < 0).
+            t = P['thickness']; W = P['width']; H = P['height']; D = P['depth']
+            body = profile_solid([(0, 0), (D, 0), (D, t), (t, t), (t, H), (0, H)], W, plane='XZ')
+
+            # Paper scroll relief on the outer face: a flat sheet with a roll across the top and bottom.
+            m = P['scroll_margin']; rr = P['roll_radius']; rel = P['relief']
+            sheet = Part.makeBox(rel + 0.5, W - 2 * m, H - 2 * m - 4 * rr, App.Vector(-rel, m, m + 2 * rr))
+            rolls = []
+            for z in (m + rr, H - m - rr):
+                rolls.append(Part.makeCylinder(rr, W - 2 * m + 8, App.Vector(-rr + 0.5, m - 4, z), App.Vector(0, 1, 0)))
+                for y, dy in ((m - 4, -1), (W - m + 4, 1)):          # spindle knobs on each end
+                    rolls.append(Part.makeCylinder(rr * 0.45, 5, App.Vector(-rr + 0.5, y, z), App.Vector(0, dy, 0)))
+            f = doc.addObject('Part::Feature', 'Bookend')
+            f.Shape = union(body, sheet, rolls)
+            result = f
+"""#
+
+    static let codeInstructions = """
         Write a FreeCAD 1.0 Python script that builds the part in the build plan.
 
         Already defined when your script runs: App (the FreeCAD module), Part, math, doc (a new empty document),
@@ -439,6 +583,44 @@ enum Prompts {
         Do not add chamfers, fillets or makeThickness to a vessel. Never trim a part with a box to make it fit. Also available: section(z, R, lobes, depth,
         twist_deg) returns one closed cross-section wire, for other lofted parts.
         If a shape comes out invalid, check intermediates with shape.isValid() and simplify.
+
+        OTHER PARTS (brackets, bookends, stands, holders, boxes, plaques): build from solids with these
+        tested helpers, then join everything with union():
+            profile_solid(points, depth, plane='XZ', offset=0.0, smooth=False)
+                a flat outline extruded into a solid. points are (u, v) corners in order. plane 'XY': u=x, v=y,
+                extruded +Z; 'XZ': u=x, v=z, extruded +Y; 'YZ': u=y, v=z, extruded +X. offset = where the
+                outline sits along that third axis. smooth=True = a smooth closed curve through the points.
+                Most brackets, L-shapes and bookends are ONE profile extruded across their width.
+            spiral_solid(cu, cv, r_start, r_end, turns, width, depth, plane='XZ', offset=0.0, start_deg=0.0)
+                a spiral ribbon (scroll, curl) of line `width`, extruded `depth`: for scrollwork and reliefs.
+            union(a, b, [c, d], ...)  fuses into ONE solid; raises an error naming pieces that don't touch.
+            strut(a, b, width, thickness=None, round_bar=False)
+                a straight bar between two points (App.Vector or (x, y, z)); its ends overrun by half the width,
+                so struts meeting at a point fuse. For frames, braces, legs, railings, lattices.
+            truss(length, height, panels, chord, web, depth, y=0, z=0, pattern='warren')
+                a whole flat truss side as ONE solid, in the XZ plane from y to y + depth, bottom chord on z.
+                pattern: 'warren', 'warren_verticals', 'pratt' or 'lattice'. For truss bridges, girders, gantries.
+            Part.makeBox(l, w, h, App.Vector(x, y, z)), Part.makeCylinder(r, h, App.Vector(x, y, z), App.Vector(dx, dy, dz))
+        Decoration on a face (scrolls, motifs, borders): make it a relief 1.5 to 3 mm proud of the face, and
+        start it 0.5 mm INSIDE the face so it fuses (e.g. face at x = t, relief offset = t - 0.5).
+        Then: f = doc.addObject('Part::Feature', 'Part'); f.Shape = union(...); result = f
+        Use plain ASCII in your code and comments.
+        Before writing geometry, choose a layout and state it in a comment: which axis is width, depth and
+        height, where each face is. Keep every part between z = 0 and the top, overlapping what it joins.
+
+        Worked example (tested): an L-shaped bookend with a paper-scroll relief on its upright, using
+        P keys thickness, width, height, depth, scroll_margin, roll_radius, relief:
+        <<EXAMPLE>>
+
+        Worked example (tested): a through box-girder bridge, P keys span, clear_width, girder_width,
+        girder_height, deck_thickness, flange_overhang, flange_thickness, stiffeners:
+        <<EXAMPLE2>>
+
+        Worked example (tested): a through-truss ("box") bridge with sloping end posts, top X-bracing and a
+        lattice deck, P keys span, width, height, panels, side_thickness, chord, web, deck_thickness,
+        deck_cell, deck_bar:
+        <<EXAMPLE3>>
+        Never put backslashes inside f-string braces; build such strings before the f-string.
         """
 }
 
@@ -574,9 +756,259 @@ def vessel(profile, wall, floor, lobes=0, twist_deg=0.0):
     return result
 
 
+def _plane_vec(u, v, plane, off=0.0):
+    if plane == 'XY': return App.Vector(u, v, off)
+    if plane == 'XZ': return App.Vector(u, off, v)
+    if plane == 'YZ': return App.Vector(off, u, v)
+    raise ValueError("plane must be 'XY', 'XZ' or 'YZ'")
+
+def _normal(plane):
+    return {'XY': App.Vector(0, 0, 1), 'XZ': App.Vector(0, 1, 0), 'YZ': App.Vector(1, 0, 0)}[plane]
+
+def profile_solid(points, depth, plane='XZ', offset=0.0, smooth=False):
+    """A flat profile extruded into a solid. points: (u, v) corners in order, in plane 'XY' (u=x, v=y),
+    'XZ' (u=x, v=z) or 'YZ' (u=y, v=z), sitting at `offset` along the third axis and extruded `depth`
+    mm along it (+Z, +Y or +X). smooth=True runs a smooth closed curve through the points instead."""
+    pts = [(float(u), float(v)) for u, v in points]
+    if len(pts) > 1 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6:
+        pts = pts[:-1]
+    if len(pts) < 3:
+        raise ValueError('profile_solid() needs at least 3 points.')
+    vs = [_plane_vec(u, v, plane, offset) for u, v in pts]
+    if smooth:
+        c = Part.BSplineCurve(); c.interpolate(vs, PeriodicFlag=True)
+        wire = Part.Wire(c.toShape())
+    else:
+        wire = Part.makePolygon(vs + [vs[0]])
+    face = Part.Face(wire)
+    if not face.isValid() or face.Area < 1e-6:
+        raise ValueError('The profile crosses itself or has no area; check the point order.')
+    return face.extrude(_normal(plane) * depth)
+
+def spiral_solid(cu, cv, r_start, r_end, turns, width, depth, plane='XZ', offset=0.0, start_deg=0.0, n=None):
+    """A spiral ribbon (scroll, curl) of the given line `width`, extruded `depth` mm: for reliefs and
+    scrollwork. Centred at (cu, cv) in `plane`, radius growing from r_start to r_end over `turns`."""
+    n = n or max(40, int(turns * 60))
+    centre = []
+    for i in range(n + 1):
+        t = i / n
+        a = math.radians(start_deg) + 2 * math.pi * turns * t
+        r = r_start + (r_end - r_start) * t
+        centre.append((cu + r * math.cos(a), cv + r * math.sin(a)))
+    left, right = [], []
+    for i, (u, v) in enumerate(centre):
+        u0, v0 = centre[max(i - 1, 0)]; u1, v1 = centre[min(i + 1, n)]
+        du, dv = u1 - u0, v1 - v0; L = math.hypot(du, dv) or 1.0
+        nu, nv = -dv / L, du / L
+        left.append((u + nu * width / 2, v + nv * width / 2))
+        right.append((u - nu * width / 2, v - nv * width / 2))
+    ring = left + right[::-1]
+    vs = [_plane_vec(u, v, plane, offset) for u, v in ring]
+    face = Part.Face(Part.makePolygon(vs + [vs[0]]))
+    if not face.isValid():
+        raise ValueError('The spiral overlaps itself: give it fewer turns, a narrower width or a bigger change in radius.')
+    return face.extrude(_normal(plane) * depth)
+
+def union(*shapes):
+    """Fuses solids (or lists of them) into ONE solid, or raises an error saying which pieces don't touch."""
+    flat = []
+    for s in shapes:
+        flat.extend(s if isinstance(s, (list, tuple)) else [s])
+    for x in flat:
+        if hasattr(x, 'Document') and hasattr(x, 'Shape') and not hasattr(x, 'multiFuse'):
+            x.Document.recompute()      # document objects get their shape only on recompute
+            break
+    flat = [x.Shape if hasattr(x, 'Shape') and not hasattr(x, 'multiFuse') else x for x in flat]
+    flat = [x for x in flat if not x.isNull()]
+    if not flat:
+        raise ValueError('union() was given nothing.')
+    result = flat[0]
+    if len(flat) > 1:
+        result = flat[0].multiFuse(flat[1:])
+    result = result.removeSplitter()
+    if len(result.Solids) != 1:
+        parts = []
+        for i, s in enumerate(result.Solids):
+            b = s.BoundBox
+            parts.append('piece %d: x %.1f..%.1f, y %.1f..%.1f, z %.1f..%.1f' % (i + 1, b.XMin, b.XMax, b.YMin, b.YMax, b.ZMin, b.ZMax))
+        raise ValueError('union() made %d separate pieces; they must overlap (by 0.5 mm or more) to join. ' % len(result.Solids) + '; '.join(parts))
+    return result.Solids[0]
+
+
+def strut(a, b, width, thickness=None, round_bar=False):
+    """A straight bar from point a to point b (App.Vectors or (x, y, z) tuples), width x thickness mm
+    in section (round_bar=True: a rod of diameter `width`). Ends are extended by half the width so
+    struts that meet at a point overlap and fuse."""
+    a = App.Vector(*a) if isinstance(a, (tuple, list)) else App.Vector(a)
+    b = App.Vector(*b) if isinstance(b, (tuple, list)) else App.Vector(b)
+    d = b - a
+    L = d.Length
+    if L < 1e-6:
+        raise ValueError('strut() needs two different points.')
+    u = App.Vector(d).normalize()
+    a2 = a - u * (width / 2.0)
+    L2 = L + width
+    if round_bar:
+        return Part.makeCylinder(width / 2.0, L2, a2, u)
+    t = thickness if thickness else width
+    bar = Part.makeBox(L2, width, t, App.Vector(0, -width / 2.0, -t / 2.0))
+    rot = App.Rotation(App.Vector(1, 0, 0), u)
+    bar.Placement = App.Placement(a2, rot)
+    return bar
+
+
+def truss(length, height, panels, chord, web, depth, y=0.0, z=0.0, pattern='warren'):
+    """A flat truss side (bridge side, girder, gantry) in the XZ plane, `depth` mm thick from y to y + depth,
+    bottom chord on z. length along X, height to the top of the top chord, `panels` bays.
+    chord / web: widths of the chords and of the diagonal/vertical members. pattern: 'warren' (zigzag),
+    'warren_verticals', 'pratt' or 'lattice' (crossed diagonals). Returns ONE solid."""
+    yc = y + depth / 2.0
+    zb = z + chord / 2.0
+    zt = z + height - chord / 2.0
+    xs = [length * i / panels for i in range(panels + 1)]
+    parts = [Part.makeBox(length, depth, chord, App.Vector(0, y, z)),
+             Part.makeBox(length, depth, chord, App.Vector(0, y, z + height - chord))]
+    bar = lambda p, q: strut(p, q, web, depth)
+    def P(x, zz): return App.Vector(x, yc, zz)
+    for i in range(panels):
+        x0, x1 = xs[i], xs[i + 1]
+        xm = (x0 + x1) / 2.0
+        if pattern in ('warren', 'warren_verticals'):
+            parts += [bar(P(x0, zb), P(xm, zt)), bar(P(xm, zt), P(x1, zb))]
+            if pattern == 'warren_verticals':
+                parts.append(bar(P(xm, zb), P(xm, zt)))
+        elif pattern == 'pratt':
+            left = i < panels / 2.0
+            parts.append(bar(P(x0, zt), P(x1, zb)) if left else bar(P(x0, zb), P(x1, zt)))
+        elif pattern == 'lattice':
+            parts += [bar(P(x0, zb), P(x1, zt)), bar(P(x0, zt), P(x1, zb))]
+        else:
+            raise ValueError("pattern must be 'warren', 'warren_verticals', 'pratt' or 'lattice'")
+    for x in xs:
+        if pattern != 'warren' or x in (xs[0], xs[-1]):
+            parts.append(Part.makeBox(web, depth, height, App.Vector(min(max(x - web / 2.0, 0), length - web), y, z)))
+    s = parts[0].multiFuse(parts[1:]).removeSplitter()
+    # trim anything poking past the ends, top or bottom
+    s = s.common(Part.makeBox(length, depth + 2, height, App.Vector(0, y - 1, z)))
+    return s.Solids[0] if len(s.Solids) == 1 else s
+
+
+def _safe_edge_op(shape, kind, size, edges=None, *rest, **kw):
+    """Stands in for shape.makeFillet / shape.makeChamfer in the model script. These often fail, or hang,
+    on awkward edges, so: only straight and circular edges are used, edges that fail are skipped one by
+    one, and if none work the shape comes back unchanged. Never fatal; skips are noted in the report."""
+    notes = _INFO.setdefault('notes', [])
+    if not hasattr(shape, kind) or shape.isNull():
+        return shape
+    if edges is None:
+        edges = list(shape.Edges)
+    edges = list(edges) if isinstance(edges, (list, tuple)) else [edges]
+    simple = [e for e in edges if type(e.Curve).__name__ in ('Line', 'LineSegment', 'Circle')]
+    if len(simple) < len(edges):
+        notes.append('Skipped %s on %d curved edge(s).' % (kind[4:].lower(), len(edges) - len(simple)))
+    if not simple:
+        return shape
+    op = getattr(shape, kind)
+    try:
+        out = op(size, simple, *rest, **kw)
+        if not out.isNull() and out.isValid():
+            return out
+    except Exception:
+        pass
+    done = shape
+    skipped = 0
+    for e in simple[:60]:
+        try:
+            # find the same edge on the shape built so far
+            match = [x for x in done.Edges if x.CenterOfMass.distanceToPoint(e.CenterOfMass) < 1e-4
+                     and abs(x.Length - e.Length) < 1e-4]
+            if not match:
+                skipped += 1
+                continue
+            out = getattr(done, kind)(size, match[:1], *rest, **kw)
+            if not out.isNull() and out.isValid():
+                done = out
+            else:
+                skipped += 1
+        except Exception:
+            skipped += 1
+    if skipped:
+        notes.append('Skipped %s on %d edge(s) where it would not fit.' % (kind[4:].lower(), skipped))
+    return done
+
+
+def _protect(src, path):
+    """Compiles the model script with every .makeFillet(...) / .makeChamfer(...) routed through _safe_edge_op."""
+    import ast
+
+    class EdgeOps(ast.NodeTransformer):
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            f = node.func
+            if isinstance(f, ast.Attribute) and f.attr in ('makeFillet', 'makeChamfer'):
+                call = ast.Call(func=ast.Name('_safe_edge_op', ast.Load()),
+                                args=[f.value, ast.Constant(f.attr)] + node.args, keywords=node.keywords)
+                return ast.copy_location(call, node)
+            return node
+
+    tree = EdgeOps().visit(ast.parse(src, path))
+    ast.fix_missing_locations(tree)
+    return compile(tree, path, 'exec')
+
+
+def _render_preview(shape, path):
+    """Front, side and perspective views of the part, for the look check."""
+    import numpy as np
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    import MeshPart
+    bb0 = shape.BoundBox
+    size = max(bb0.XLength, bb0.YLength, bb0.ZLength)
+    m = MeshPart.meshFromShape(Shape=shape, LinearDeflection=max(size / 400.0, 0.1),
+                               AngularDeflection=0.5, Relative=False)
+    pts, facets = m.Topology
+    P = np.array([[p.x, p.y, p.z] for p in pts])
+    tri = P[np.array(facets)]
+    # Split big triangles so matplotlib draws them in the right order, within a triangle budget.
+    limit = size / 30.0
+    for _ in range(4):
+        e = np.max(np.stack([np.linalg.norm(tri[:, 0] - tri[:, 1], axis=1),
+                             np.linalg.norm(tri[:, 1] - tri[:, 2], axis=1),
+                             np.linalg.norm(tri[:, 2] - tri[:, 0], axis=1)]), axis=0)
+        big = e > limit
+        if not big.any() or len(tri) + 3 * big.sum() > 60000:
+            break
+        a_, b_, c_ = tri[big, 0], tri[big, 1], tri[big, 2]
+        ab, bc, ca = (a_ + b_) / 2, (b_ + c_) / 2, (c_ + a_) / 2
+        tri = np.concatenate([tri[~big], np.stack([a_, ab, ca], 1), np.stack([ab, b_, bc], 1),
+                              np.stack([ca, bc, c_], 1), np.stack([ab, bc, ca], 1)])
+    P = tri.reshape(-1, 3)
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(n, axis=1, keepdims=True)
+    n = n / np.where(ln == 0, 1, ln)
+    light = np.array([-0.4, -0.7, 0.6])
+    light = light / np.linalg.norm(light)
+    shade = 0.3 + 0.7 * np.clip(n @ light, 0, 1)
+    colours = np.stack([shade * 0.55, shade * 0.68, shade * 0.9, np.ones_like(shade)], 1)
+    lo, hi = P.min(0), P.max(0)
+    c, r = (lo + hi) / 2, (hi - lo).max() / 2
+    fig = plt.figure(figsize=(12, 3.6), dpi=100)
+    views = [('View 1', 22, -60), ('View 2', 22, 30), ('View 3', 22, 120), ('View 4', 22, 210)]
+    for i, (title, el, az) in enumerate(views):
+        ax = fig.add_subplot(1, 4, i + 1, projection='3d')
+        ax.add_collection3d(Poly3DCollection(tri, facecolors=colours, edgecolors=colours, linewidths=0.2))
+        ax.set_xlim(c[0] - r, c[0] + r); ax.set_ylim(c[1] - r, c[1] + r); ax.set_zlim(c[2] - r, c[2] + r)
+        ax.set_box_aspect((1, 1, 1)); ax.view_init(elev=el, azim=az); ax.set_axis_off(); ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def _write_report(rep):
     tmp = os.path.join(OUT_DIR, 'report.json.tmp')
-    with open(tmp, 'w') as f:
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(rep, f, indent=2)
     os.replace(tmp, os.path.join(OUT_DIR, 'report.json'))
 
@@ -585,7 +1017,7 @@ def _run():
     rep = {'ok': False, 'problems': [], 'warnings': []}
     doc = None
     try:
-        with open(os.path.join(OUT_DIR, 'params.json')) as f:
+        with open(os.path.join(OUT_DIR, 'params.json'), encoding='utf-8') as f:
             P = json.load(f)
         doc = App.newDocument()
         doc.Label = NAME
@@ -597,11 +1029,14 @@ def _run():
         doc.recompute()
 
         path = os.path.join(OUT_DIR, 'model.py')
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             src = f.read()
         ns = {'__name__': '__model__', 'App': App, 'FreeCAD': App, 'Part': Part,
-              'doc': doc, 'P': P, 'math': math, 'section': section, 'vessel': vessel}
-        exec(compile(src, path, 'exec'), ns)
+              'doc': doc, 'P': P, 'math': math, 'section': section, 'vessel': vessel,
+              'profile_solid': profile_solid, 'spiral_solid': spiral_solid, 'union': union,
+              'strut': strut, 'truss': truss}
+        ns['_safe_edge_op'] = _safe_edge_op
+        exec(_protect(src, path), ns)
         doc.recompute()
 
         bad = [o.Label for o in doc.Objects if 'Invalid' in o.State or 'Error' in o.State]
@@ -612,14 +1047,21 @@ def _run():
             raise RuntimeError('The script did not set result to the final object.')
         shape = result.Shape if hasattr(result, 'Shape') else result
         if shape.isNull() or not shape.Solids:
-            raise RuntimeError('The final object has no solid geometry.')
+            what = 'nothing' if shape.isNull() else '%s with %d faces, %d shells, 0 solids' % (
+                shape.ShapeType, len(shape.Faces), len(shape.Shells))
+            raise RuntimeError('The final object has no solid geometry (it is %s). Build solids: extrude a '
+                               'Part.Face, use profile_solid(), or wrap a closed shell with Part.Solid(shell).' % what)
         if len(shape.Solids) > 1:
             solids = sorted(shape.Solids, key=lambda x: x.Volume, reverse=True)
             if sum(x.Volume for x in solids[1:]) < 0.01 * solids[0].Volume:
                 rep['warnings'].append('Dropped %d tiny loose fragment(s).' % (len(solids) - 1))
                 shape = solids[0]
             else:
-                rep['problems'].append('The final shape is %d separate solids; it must be one.' % len(shape.Solids))
+                where = '; '.join('piece %d: x %.1f..%.1f, y %.1f..%.1f, z %.1f..%.1f' % (
+                    i + 1, x.BoundBox.XMin, x.BoundBox.XMax, x.BoundBox.YMin, x.BoundBox.YMax,
+                    x.BoundBox.ZMin, x.BoundBox.ZMax) for i, x in enumerate(solids[:6]))
+                rep['problems'].append('The final shape is %d separate solids; it must be one. Pieces must overlap '
+                                       'by 0.5 mm or more; join them with union(). %s' % (len(shape.Solids), where))
         if not shape.isValid():
             rep['problems'].append('The final shape is not valid geometry (broken or self-intersecting).')
 
@@ -663,6 +1105,12 @@ def _run():
         doc.saveAs(fcstd)
         rep['stl'] = stl
         rep['fcstd'] = fcstd
+        try:
+            preview = os.path.join(OUT_DIR, 'preview.png')
+            _render_preview(shape, preview)
+            rep['preview'] = preview
+        except Exception as e:
+            rep['warnings'].append('No preview: %s' % e)
         rep['ok'] = True
         if App.GuiUp:
             try:
@@ -819,6 +1267,8 @@ final class Pipeline: ObservableObject {
             var best: (dir: URL, report: [String: Any])?
             var triedOverhangs = false
             var lastError = ""
+            var bestLooksRight = false
+            var reviewsUsed = 0
             let keys = plan.parameters.map(\.name).joined(separator: ", ")
 
             for attempt in 1...max(1, settings.maxAttempts) {
@@ -883,8 +1333,43 @@ final class Pipeline: ObservableObject {
                 let pct = report["overhang_percent"] as? Double ?? 0
                 let area = report["overhang_area_mm2"] as? Double ?? 0
                 say("Built and checked: \(describe(report))")
+
+                // Look at it: does it resemble what was asked for?
+                var looksRight = true
+                var lookProblems: [String] = []
+                if settings.visualReview, let preview = report["preview"] as? String,
+                   let png = try? Data(contentsOf: URL(fileURLWithPath: preview)) {
+                    status = "Checking it looks right…"
+                    say("Checking the look with \(settings.visionModel)")
+                    var review = "What was asked for:\n\(text.isEmpty ? "(see the sketch)" : text)\n\n"
+                    review += "The plan: \(plan.summary)\n\nThe first image shows the model from four directions, all round."
+                    if images.count > 0 { review += " The second image is the sketch it was made from." }
+                    if let verdict = try? await ollama.chat(model: settings.visionModel, system: Prompts.reviewer,
+                                                            user: review, images: [png] + images, json: true,
+                                                            think: settings.visionThink),
+                       let start = verdict.firstIndex(of: "{"), let end = verdict.lastIndex(of: "}"),
+                       let obj = (try? JSONSerialization.jsonObject(with: Data(verdict[start...end].utf8))) as? [String: Any] {
+                        lookProblems = (obj["problems"] as? [String] ?? []).filter { !$0.isEmpty }
+                        looksRight = (obj["matches"] as? Bool ?? true) || lookProblems.isEmpty
+                        say(looksRight ? "It looks right." : "It doesn't look right yet: " + lookProblems.joined(separator: " "))
+                    } else {
+                        say("Couldn't get a verdict on the look, so carrying on.")
+                    }
+                }
+
                 let previousPct = best?.report["overhang_percent"] as? Double ?? .infinity
-                if best == nil || pct < previousPct { best = (attemptDir, report) }
+                if best == nil || (looksRight && !bestLooksRight) || (looksRight == bestLooksRight && pct <= previousPct) {
+                    best = (attemptDir, report)
+                    bestLooksRight = looksRight
+                }
+
+                if !looksRight, reviewsUsed < settings.maxLookFixes, attempt < settings.maxAttempts {
+                    reviewsUsed += 1
+                    feedback = "It builds, but the rendered views don't match what was asked for:\n"
+                        + lookProblems.map { "- \($0)" }.joined(separator: "\n")
+                        + "\nFix these, using the helpers (profile_solid, spiral_solid, union, vessel). Keep the plan's dimensions."
+                    continue
+                }
 
                 if settings.improveOverhangs, pct > settings.overhangLimitPercent, !triedOverhangs,
                    attempt < settings.maxAttempts {
@@ -908,7 +1393,7 @@ final class Pipeline: ObservableObject {
                 try? FileManager.default.removeItem(at: dst)
                 try FileManager.default.copyItem(at: src, to: dst)
             }
-            for file in ["model.py", "report.json"] {
+            for file in ["model.py", "report.json", "preview.png"] {
                 let dst = dir.appendingPathComponent(file)
                 try? FileManager.default.removeItem(at: dst)
                 try? FileManager.default.copyItem(at: best.dir.appendingPathComponent(file), to: dst)
@@ -954,7 +1439,7 @@ final class Pipeline: ObservableObject {
         let reportURL = attemptDir.appendingPathComponent("report.json")
         try? FileManager.default.removeItem(at: reportURL)
         let path = runPath.path
-        let launcher = "exec(compile(open(r'\(path)').read(), r'\(path)', 'exec'), {'__name__': '__sketchcad__'})"
+        let launcher = "exec(compile(open(r'\(path)', encoding='utf-8').read(), r'\(path)', 'exec'), {'__name__': '__sketchcad__'})"
 
         guard let cmd = Self.findFreeCADCmd(settings.freecadCmd) else {
             throw AppError("Can't find FreeCAD's command-line tool (freecadcmd). Set freecadCmd in settings.json.")

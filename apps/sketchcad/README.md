@@ -7,7 +7,8 @@ Turns a rough sketch, a description, or both into a parametric FreeCAD model and
 1. **Plan.** A vision model (`gemma4:26b`) describes the sketch: its shape, every dimension written on it and any notes. Then `gpt-oss:120b` turns that and your description into a build plan: named dimensions, modelling steps, print orientation and any assumptions it had to make.
 2. **Script.** A model turns the plan into a FreeCAD Python script. The script uses parametric objects (boxes, cylinders, cuts, fusions) whose sizes are linked to a spreadsheet called `Params`.
 3. **Build.** A headless copy of FreeCAD runs the script in the background. It's stopped if it runs for more than 5 minutes (`buildTimeoutSeconds`), so a stuck geometry operation can't freeze anything. If FreeCAD is open with the MCP Bridge turned on, the finished model opens there.
-4. **Check.** The part must be a single valid solid that sits flat on the bed and fits the K2 Pro's 300 × 300 × 300 mm build volume. Errors and failed checks go back to the model to fix, with up to 4 attempts. If more than 3% of the surface overhangs beyond 45°, the model gets one extra pass to make the part more printable. The version with the least overhang is kept.
+4. **Look.** Each build is rendered from four directions (`preview.png`). The vision model compares the views with your description and sketch. If a feature you asked for is missing or the form is wrong, for example a bookend that couldn't hold books, its list of fixes goes back to the script writer. This happens up to 2 times (`maxLookFixes`; turn it off with `visualReview`).
+5. **Check.** The part must be a single valid solid that sits flat on the bed and fits the K2 Pro's 300 × 300 × 300 mm build volume. Errors and failed checks go back to the model to fix, with up to 4 attempts. If more than 3% of the surface overhangs beyond 45°, the model gets one extra pass to make the part more printable. The version with the least overhang is kept.
 
 The design rules assume PLA and a 0.4 mm nozzle:
 
@@ -25,7 +26,13 @@ cd ~/AIStudio/apps/sketchcad
 ./start.sh        # opens it (builds first if needed)
 ```
 
-To add a Stream Deck button, set its command to `/Users/angus/AIStudio/apps/sketchcad/start.sh`.
+To add a Stream Deck button, copy the Photoscan key to an empty key. Change all three of its commands, and set its icon to `apps/sketchcad/button.png`. The button builds SketchCAD the first time if needed, then opens it. The key is lit while SketchCAD is open and greyed out while it's closed.
+
+| Stream Deck setting | Command |
+|---|---|
+| Run | `/Users/angus/AIStudio/apps/sketchcad/start.sh` |
+| Status (running / stopped) | `/Users/angus/AIStudio/apps/sketchcad/status.sh` |
+| Stop | `/Users/angus/AIStudio/apps/sketchcad/stop.sh` |
 
 ## Use
 
