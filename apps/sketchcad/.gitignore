@@ -1,0 +1,5 @@
+# Built app, build log and per-Mac settings
+SketchCAD.app/
+build.log
+SketchCAD.bin
+settings.json
