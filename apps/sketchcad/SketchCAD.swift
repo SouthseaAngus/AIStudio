@@ -16,15 +16,19 @@ import UniformTypeIdentifiers
 struct Settings: Codable {
     var ollamaHost = "http://127.0.0.1:11434"
     var visionModel = "gemma4:26b"      // reads the sketch; must accept images
-    var designModel = "gpt-oss:120b"    // writes the build plan
-    var codeModel = "gpt-oss:120b"      // slower than gemma4, but far better at FreeCAD scripts
+    var designModel = "qwen3.8:27b"     // writes the build plan (gave far better cross-sections than gpt-oss)
+    var codeModel = "qwen3.8:27b"       // won the Dec 2026 bake-off against gpt-oss:120b and qwen3-coder-next
     var visionThink: Bool? = false
-    var designThink: Bool? = nil        // gpt-oss can't turn thinking off, so don't send it
+    var designThink: Bool? = false
     var codeThink: Bool? = nil          // gpt-oss can't turn thinking off, so don't send it
     var numCtx = 16384
     var freecadBridgeURL = "http://127.0.0.1:39280/mcp"
     var freecadCmd = "/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd"
     var maxAttempts = 4
+    var approvePlans = true             // show a round part's cross-section and wait for Build / Try another
+    var maxPlans = 4                    // plan attempts when a cross-section is broken
+    var codeMaxTokens = 16000           // stops a model that thinks forever
+    var codeTimeoutSeconds = 600.0      // longest wait for one script; a slow one just costs that attempt
     var buildTimeoutSeconds = 300.0
     var improveOverhangs = true
     var visualReview = true
@@ -99,20 +103,22 @@ struct Ollama {
     }
 
     func chat(model: String, system: String, user: String, images: [Data] = [],
-              json: Bool = false, think: Bool? = nil) async throws -> String {
+              json: Bool = false, think: Bool? = nil, maxTokens: Int? = nil,
+              timeout: TimeInterval = 1200) async throws -> String {
         guard let url = URL(string: host + "/api/chat") else { throw AppError("Bad Ollama host: \(host)") }
         var userMessage: [String: Any] = ["role": "user", "content": user]
         if !images.isEmpty { userMessage["images"] = images.map { $0.base64EncodedString() } }
         var payload: [String: Any] = [
             "model": model,
             "stream": false,
-            "options": ["temperature": 0.2, "num_ctx": numCtx],
+            "options": maxTokens.map { ["temperature": 0.2, "num_ctx": numCtx, "num_predict": $0] as [String: Any] }
+                ?? ["temperature": 0.2, "num_ctx": numCtx],
             "messages": [["role": "system", "content": system], userMessage],
         ]
         if json { payload["format"] = "json" }
         if let think { payload["think"] = think }
 
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -234,6 +240,8 @@ struct Plan {
     var parameters: [Parameter]
     var json: String          // the plan as sent to the code model, with tidied parameter names
     var markdown: String
+    var profile: [(Double, Double)] = []   // (r, z) cross-section, for round parts
+    var inUseUp: String? = nil             // axis that points up in use, for parts that must stand
 
     static func parse(_ text: String, fallbackName: String) throws -> Plan {
         guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
@@ -276,7 +284,18 @@ struct Plan {
             }
         }
         if let o = obj["print_orientation"] as? String { md += "\n**Print orientation:** \(o)\n" }
-        return Plan(name: name, summary: summary, parameters: params, json: pretty, markdown: md)
+        func num(_ v: Any) -> Double? { (v as? NSNumber)?.doubleValue ?? Double("\(v)") }
+        let profile: [(Double, Double)] = (obj["profile"] as? [[Any]] ?? []).compactMap { pt in
+            guard pt.count >= 2, let r = num(pt[0]), let z = num(pt[1]) else { return nil }
+            return (r, z)
+        }
+        if profile.count >= 3 { md += "\n![Cross-section](plan profile.png)\n" }
+        var up = (obj["in_use_up"] as? String)?.trimmingCharacters(in: .whitespaces).uppercased()
+        if let u = up, u.count == 1 { up = "+" + u }
+        let validUp = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"].contains(up ?? "") ? up : nil
+        if let validUp { md += "\n**Stands with \(validUp) up** (checked for tipping).\n" }
+        return Plan(name: name, summary: summary, parameters: params, json: pretty, markdown: md,
+                    profile: profile.count >= 3 ? profile : [], inUseUp: validUp)
     }
 
     /// A Python identifier that FreeCAD also accepts as a spreadsheet alias.
@@ -287,6 +306,63 @@ struct Plan {
         if out.isEmpty { out = "p" }
         let looksLikeCell = out.range(of: "^[a-z]{1,3}[0-9]+$", options: .regularExpression) != nil
         if out.first!.isNumber || looksLikeCell { out = "p_" + out }
+        return out
+    }
+
+    /// What's wrong with the cross-section, if anything: empty when it can be built.
+    var profileProblems: [String] {
+        guard profile.count >= 3 else { return [] }
+        var out: [String] = []
+        let pts = profile
+        var area = 0.0
+        for i in pts.indices {
+            let (x0, y0) = pts[i], (x1, y1) = pts[(i + 1) % pts.count]
+            area += x0 * y1 - x1 * y0
+        }
+        if abs(area) / 2 < 1 { out.append("The cross-section has no area.") }
+        if pts.contains(where: { $0.0 < -0.01 }) { out.append("Some points have a negative radius; r must be 0 or more.") }
+        // edges that cross (not counting neighbours)
+        func cross(_ a: (Double, Double), _ b: (Double, Double), _ c: (Double, Double), _ d: (Double, Double)) -> Bool {
+            func o(_ p: (Double, Double), _ q: (Double, Double), _ r: (Double, Double)) -> Double {
+                (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+            }
+            let d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d)
+            return ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+                && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))
+        }
+        let n = pts.count
+        outer: for i in 0..<n {
+            for j in (i + 2)..<(n + i - 1) where j < n + i - 1 {
+                let jj = j % n
+                if (jj + 1) % n == i { continue }
+                if cross(pts[i], pts[(i + 1) % n], pts[jj], pts[(jj + 1) % n]) {
+                    out.append("The cross-section's outline crosses itself (near points \(i + 1) and \(jj + 1)).")
+                    break outer
+                }
+            }
+        }
+        // touching at a single point: a corner on, or nearly on, a part of the outline it isn't next to
+        func dist(_ p: (Double, Double), _ a: (Double, Double), _ b: (Double, Double)) -> Double {
+            let dx = b.0 - a.0, dy = b.1 - a.1
+            let len2 = dx * dx + dy * dy
+            let t = len2 == 0 ? 0 : max(0, min(1, ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2))
+            return hypot(p.0 - (a.0 + t * dx), p.1 - (a.1 + t * dy))
+        }
+        if out.isEmpty {
+            pinch: for i in 0..<n {
+                for j in 0..<n {
+                    let a = j, b = (j + 1) % n
+                    if i == a || i == b || (i + 1) % n == a || (b + 1) % n == i { continue }
+                    if dist(pts[i], pts[a], pts[b]) < 0.4 {
+                        out.append("The outline touches itself at a single point (point \(i + 1), near r = \(fmt(pts[i].0)), z = \(fmt(pts[i].1))), so the parts there join only at a corner. Make them overlap by at least the wall thickness.")
+                        break pinch
+                    }
+                }
+            }
+        }
+        let height = (pts.map { $0.1 }.max() ?? 0) - (pts.map { $0.1 }.min() ?? 0)
+        let width = 2 * (pts.map { $0.0 }.max() ?? 0)
+        if height > 3 * width && width > 0 { out.append("It is over 3 times taller than it is wide; check the heights.") }
         return out
     }
 
@@ -369,6 +445,23 @@ enum Prompts {
         - "print_orientation": which face goes on the bed and why
         - "print_notes": short list of slicer advice (supports, infill, perimeters)
         - "assumptions": every dimension or detail you had to guess
+        - "in_use_up" (only for parts that must stand up by themselves: frames, signs, stands, bookends,
+          trophies, holders): which model axis points up when it is in use, "+X", "-X", "+Y", "-Y", "+Z" or "-Z".
+          SketchCAD checks that it stands that way without tipping. Omit it for parts that just lie flat.
+        - "profile" (only for round parts: helmets, hats, domes, lids, bowls, knobs, wheels): the cross-section as
+          a list of [r, z] points in mm, r = distance from the centre axis, z = height, tracing the whole closed
+          section in order: along the bed, up the outside, over the top, back down the inside. A shell keeps
+          its wall thickness everywhere, including the top. Use 15 to 30 points so curves look curved, and
+          make it reach r = 0 at the top unless the part is meant to be open there. It must be ONE solid piece:
+          the outline never touches or crosses itself, and parts such as a brim and a crown join along a
+          face at least a wall thickness wide, never at a single corner. Work the shape out from real
+          proportions. The inside of a part that sits over or around something (a can, a bottle, a post) only
+          has to fit it: give it a socket of that size, then rise at 45 degrees so it prints without supports.
+          Example, a British WWII Mk II "Brodie" helmet over a 66 mm drinks can (flattened crown 28 mm high,
+          wide brim with a rolled rim, 5 mm socket for the can, then a 45-degree cone inside):
+          [[56, 0], [56, 4], [53.5, 4], [53.5, 2.5], [36.4, 7.2], [34.6, 12.6], [31.7, 17.2], [27.7, 21.0],
+          [22.7, 24.0], [16.6, 26.2], [9.5, 27.6], [0, 28], [0, 25.5], [5.7, 25.4], [11.5, 24.8], [17.2, 22.2],
+          [23.0, 16.5], [28.8, 10.8], [34.5, 5], [34.5, 0]]
 
         Rules:
         - All lengths in mm. Read dimensions from the sketch's labels and the description; when one is missing,
@@ -409,6 +502,14 @@ enum Prompts {
           "lattice" or "box" (through-truss) bridge has open triangulated sides, often with sloping end posts
           and X-bracing across the top (about 70 mm high in 00 so trains fit through). A sketch or photo
           decides which. Span = the stated length.
+        - Orientation words: landscape = wider than tall, portrait = taller than wide (a 10 x 15 cm photo in
+          landscape is 150 mm wide and 100 mm high). A free-standing photo frame needs a slot the photo slides
+          into, a front window slightly smaller than the photo, and a stand that reaches the table so it stands
+          up; print it face down, with the stand ribs on the back over the side borders, and in_use_up "+Y".
+        - Dice (d4, d6, d8, d10, d12, d20): a SOLID regular polyhedron, never hollow (it must roll fairly),
+          with lightly bevelled edges and the numbers engraved 0.5 to 0.8 mm deep, about a third of the edge
+          length tall. Pips only on a d6: they don't fit on a triangle. Parameters: edge_length, bevel,
+          number_height, number_depth.
         - The steps describe the geometry only: no exporting, slicing, or filleting or chamfering every edge.
           At most, round or bevel a few named straight edges.
         - Honour every word about looks. "Decorative", "ornate", "patterned", "fancy", "textured" and the like mean
@@ -420,9 +521,40 @@ enum Prompts {
     }
 
     static let coder = codeInstructions
+        .replacingOccurrences(of: "<<EXAMPLE4>>", with: workedExample4)
         .replacingOccurrences(of: "<<EXAMPLE3>>", with: workedExample3)
         .replacingOccurrences(of: "<<EXAMPLE2>>", with: workedExample2)
         .replacingOccurrences(of: "<<EXAMPLE>>", with: workedExample)
+
+    static let workedExample4 = #"""
+            # Layout: printed FACE DOWN. X = width, Y = height when standing (bottom edge at y = 0), Z = depth:
+            # front plate at z = 0 (the bed), then the photo slot, then the back plate, then the stand ribs.
+            # The photo slides into the slot from the top edge. In use: +Y is up; it stands on the y = 0 edge
+            # of the frame and the two ribs.
+            pw, ph = P['photo_width'], P['photo_height']        # landscape: width > height
+            b, lip, gap = P['border'], P['lip'], P['slot_gap']
+            tf, tb = P['front_thickness'], P['back_thickness']
+            W, H = pw + 2 * b, ph + 2 * b
+            z1, z2 = tf, tf + gap                               # the slot sits between z1 and z2
+            win = lambda z0, t: Part.makeBox(pw - 2 * lip, ph - 2 * lip, t + 2, App.Vector(b + lip, b + lip, z0 - 1))
+
+            front = Part.makeBox(W, H, tf).cut(win(0, tf))
+            middle = Part.makeBox(W, H, gap, App.Vector(0, 0, z1)).cut(          # slot: photo-sized, open at the top
+                Part.makeBox(pw + 1, ph + b + 1, gap + 2, App.Vector(b - 0.5, b - 0.5, z1 - 1)))
+            back = Part.makeBox(W, H, tb, App.Vector(0, 0, z2)).cut(win(z2, tb))
+            parts = [front, middle, back]
+
+            # Stand: two triangular ribs on the back, over the side borders (so they're supported when printing),
+            # flat along y = 0 so it stands upright
+            D, Hr, rt = P['stand_depth'], P['stand_height'], P['rib_thickness']
+            zb = z2 + tb
+            for x in ((b - rt) / 2.0, W - (b + rt) / 2.0):
+                parts.append(profile_solid([(0, zb - 0.5), (0, zb + D), (Hr, zb - 0.5)], rt, plane='YZ', offset=x))
+
+            f = doc.addObject('Part::Feature', 'PhotoFrame')
+            f.Shape = union(parts)
+            result = f
+"""#
 
     static let workedExample3 = #"""
             # Layout: X along the track (span), Y across the bridge, Z up. Deck on the bed at z = 0.
@@ -594,6 +726,23 @@ enum Prompts {
             spiral_solid(cu, cv, r_start, r_end, turns, width, depth, plane='XZ', offset=0.0, start_deg=0.0)
                 a spiral ribbon (scroll, curl) of line `width`, extruded `depth`: for scrollwork and reliefs.
             union(a, b, [c, d], ...)  fuses into ONE solid; raises an error naming pieces that don't touch.
+            polyhedron(kind, edge)  a regular solid sitting on one face, base at z = 0: 'tetrahedron' (d4), 'cube' (d6),
+                'octahedron' (d8), 'dodecahedron' (d12), 'icosahedron' (d20). Edge length in mm.
+            label_faces(solid, labels, height, depth, raised=False)  engraves one label per main flat face, centred
+                and upright; with numbers 1..n opposite faces add up to n + 1 (dice). Returns the new solid.
+            text_solid(text, height, depth)  text as a solid, centred on the origin, from z = 0 up to depth.
+                A d20: die = polyhedron('icosahedron', 25); die = die.makeChamfer(1.0, die.Edges)
+                       die = label_faces(die, [str(i) + ('.' if i in (6, 9) else '') for i in range(1, 21)], 7, 0.6)
+                For ANY die use exactly this: polyhedron, makeChamfer, label_faces. Never hollow it, and never
+                place numbers or pips yourself. (A cut tool that starts at a face and points outward removes
+                nothing: recesses must go INTO the part.)
+            revolve_solid(points, angle=360.0, smooth=False)
+                ROUND PARTS (helmets, hats, domes, lids, caps, knobs, bowls, wheels, finials): ONE closed cross-section
+                of (r, z) points, r = distance from the Z axis, revolved around Z. Trace the WHOLE section in
+                order: along the bed, up the outside, over the top, back down the inside. The inside of a shell
+                stays a wall thickness below the outside, so the top stays closed. If the plan has a "profile"
+                list, build exactly that: revolve_solid(plan profile points). Never make domes by cutting one
+                solid from another of the same height: that leaves a hole in the top.
             strut(a, b, width, thickness=None, round_bar=False)
                 a straight bar between two points (App.Vector or (x, y, z)); its ends overrun by half the width,
                 so struts meeting at a point fuse. For frames, braces, legs, railings, lattices.
@@ -620,6 +769,13 @@ enum Prompts {
         lattice deck, P keys span, width, height, panels, side_thickness, chord, web, deck_thickness,
         deck_cell, deck_bar:
         <<EXAMPLE3>>
+
+        Worked example (tested): a free-standing landscape photo frame, printed face down, photo slides in
+        from the top, stands on its bottom edge and two rib stands (plan in_use_up "+Y"), P keys photo_width,
+        photo_height, border, lip, slot_gap, front_thickness, back_thickness, stand_depth, stand_height,
+        rib_thickness:
+        <<EXAMPLE4>>
+        When the plan has in_use_up, the part must stand on the faces at the low end of that axis.
         Never put backslashes inside f-string braces; build such strings before the f-string.
         """
 }
@@ -633,10 +789,14 @@ enum Runner {
     }
 
     static let body = #"""
-import os, json, math, traceback
+import os, json, math, traceback, sys, importlib
 import FreeCAD as App
 import Part
 
+_LIB = r'''"""SketchCAD helper library and model builder. Written by SketchCAD's runner; do not edit."""
+import math
+import FreeCAD as App
+import Part
 
 _INFO = {}
 
@@ -893,6 +1053,193 @@ def truss(length, height, panels, chord, web, depth, y=0.0, z=0.0, pattern='warr
     return s.Solids[0] if len(s.Solids) == 1 else s
 
 
+def revolve_solid(points, angle=360.0, smooth=False):
+    """A solid of revolution around the Z axis from ONE closed cross-section. points: (r, z) pairs in
+    order (r = distance from the axis, >= 0; z = height), tracing the whole section: outside surface,
+    inside surface and any brim or lip, so a shell comes out closed where the section is closed.
+    smooth=True runs a smooth curve through the points (only for a section with no sharp corners)."""
+    pts = [(max(float(r), 0.0), float(z)) for r, z in points]
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    clean = []
+    for p in pts:
+        if not clean or abs(p[0] - clean[-1][0]) > 1e-6 or abs(p[1] - clean[-1][1]) > 1e-6:
+            clean.append(p)
+    if len(clean) < 3:
+        raise ValueError('revolve_solid() needs at least 3 distinct (r, z) points.')
+    vs = [App.Vector(r, 0, z) for r, z in clean]
+    if smooth:
+        c = Part.BSplineCurve(); c.interpolate(vs, PeriodicFlag=True)
+        wire = Part.Wire(c.toShape())
+    else:
+        wire = Part.makePolygon(vs + [vs[0]])
+    face = Part.Face(wire)
+    if not face.isValid() or face.Area < 1e-6:
+        raise ValueError('The cross-section crosses itself or has no area; check the (r, z) point order.')
+    return face.revolve(App.Vector(0, 0, 0), App.Vector(0, 0, 1), angle)
+
+
+def polyhedron(kind, edge, face_down=True):
+    """A regular polyhedron (dice and the like) as one solid, edge length `edge` mm. kind: 'tetrahedron' (d4),
+    'cube' (d6), 'octahedron' (d8), 'dodecahedron' (d12) or 'icosahedron' (d20). With face_down=True it sits
+    on one face, centred on the Z axis with its base at z = 0, ready to print."""
+    import itertools
+    phi = (1 + 5 ** 0.5) / 2.0
+    k = kind.lower()
+    if k in ('tetrahedron', 'd4'):
+        vs = [(1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)]
+    elif k in ('cube', 'd6'):
+        vs = list(itertools.product((-1, 1), repeat=3))
+    elif k in ('octahedron', 'd8'):
+        vs = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    elif k in ('dodecahedron', 'd12'):
+        vs = list(itertools.product((-1, 1), repeat=3))
+        for a, b in itertools.product((-1, 1), repeat=2):
+            vs += [(0, a / phi, b * phi), (a / phi, b * phi, 0), (a * phi, 0, b / phi)]
+    elif k in ('icosahedron', 'd20'):
+        vs = []
+        for a, b in itertools.product((-1, 1), repeat=2):
+            vs += [(0, a, b * phi), (a, b * phi, 0), (a * phi, 0, b)]
+    else:
+        raise ValueError("kind must be tetrahedron, cube, octahedron, dodecahedron or icosahedron")
+    V = [App.Vector(*v) for v in vs]
+    # faces of the convex hull: planes through three vertices with every vertex on one side
+    planes = []
+    for a, b, c in itertools.combinations(range(len(V)), 3):
+        n = (V[b] - V[a]).cross(V[c] - V[a])
+        if n.Length < 1e-9:
+            continue
+        n.normalize()
+        d = n.dot(V[a])
+        side = [n.dot(v) - d for v in V]
+        if max(side) < 1e-6:
+            pass
+        elif min(side) > -1e-6:
+            n, d = n * -1, -d
+        else:
+            continue
+        if any(abs(n.dot(p[0]) - 1) < 1e-6 and abs(d - p[1]) < 1e-6 for p in planes):
+            continue
+        planes.append((n, d))
+    faces = []
+    for n, d in planes:
+        on = [v for v in V if abs(n.dot(v) - d) < 1e-6]
+        c = sum(on, App.Vector()) * (1.0 / len(on))
+        u = (on[0] - c).normalize()
+        w = n.cross(u)
+        on.sort(key=lambda v: math.atan2((v - c).dot(w), (v - c).dot(u)))
+        faces.append(Part.Face(Part.makePolygon(on + [on[0]])))
+    solid = Part.Solid(Part.Shell(faces))
+    if solid.Volume < 0:
+        solid.reverse()
+    e0 = min(e.Length for e in solid.Edges)
+    solid.scale(edge / e0)
+    if face_down:
+        f = solid.Faces[0]
+        n = f.normalAt(0.5, 0.5)
+        if (f.CenterOfMass - solid.CenterOfMass).dot(n) < 0:
+            n = n * -1
+        solid.rotate(App.Vector(0, 0, 0), *_axis_angle(n, App.Vector(0, 0, -1)))
+        bb = solid.BoundBox
+        c = solid.CenterOfMass
+        solid.translate(App.Vector(-c.x, -c.y, -bb.ZMin))
+    return solid
+
+
+def _axis_angle(a, b):
+    """Rotation (axis, degrees) taking direction a onto direction b."""
+    a = App.Vector(a).normalize(); b = App.Vector(b).normalize()
+    ax = a.cross(b)
+    ang = math.degrees(math.acos(max(-1.0, min(1.0, a.dot(b)))))
+    if ax.Length < 1e-9:
+        ax = App.Vector(1, 0, 0) if abs(a.x) < 0.9 else App.Vector(0, 1, 0)
+        if ang < 1e-6:
+            return ax, 0.0
+    return ax.normalize(), ang
+
+
+_FONTS = ['/System/Library/Fonts/Supplemental/Arial Bold.ttf', '/System/Library/Fonts/Supplemental/Arial.ttf',
+          '/Library/Fonts/Arial Unicode.ttf']
+
+
+def text_solid(text, height, depth, font=None):
+    """Text as a solid: letters `height` mm tall, `depth` mm thick, centred on the origin in the XY plane,
+    extruded from z = 0 to z = depth."""
+    import os
+    font = font or next((f for f in _FONTS if os.path.exists(f)), None)
+    if not font:
+        raise ValueError('No font found for text_solid().')
+    chars = Part.makeWireString(str(text), font, float(height), 0)
+    solids = []
+    for wires in chars:
+        if not wires:
+            continue
+        face = Part.makeFace(wires, 'Part::FaceMakerBullseye')
+        solids.append(face.extrude(App.Vector(0, 0, depth)))
+    if not solids:
+        raise ValueError('text_solid() made nothing for %r.' % text)
+    s = solids[0].multiFuse(solids[1:]) if len(solids) > 1 else solids[0]
+    bb = s.BoundBox
+    s.translate(App.Vector(-(bb.XMin + bb.XMax) / 2.0, -(bb.YMin + bb.YMax) / 2.0, 0))
+    return s
+
+
+def label_faces(solid, labels, height, depth, raised=False, faces=None, font=None):
+    """Engraves (or with raised=True, embosses) one label per flat face, centred on the face and upright
+    towards one of its corners: numbers on dice, letters on blocks. labels: list of strings, one per face,
+    in the order of `faces` (default: every flat face, opposite faces paired so that, for numbers 1..n,
+    opposite faces add up to n + 1)."""
+    if solid.ShapeType == 'Compound' and len(solid.Solids) == 1:
+        solid = solid.Solids[0]
+    flat = [f for f in (faces or solid.Faces) if f.Surface.__class__.__name__ == 'Plane']
+    if faces is None and flat:
+        big = max(f.Area for f in flat)
+        flat = [f for f in flat if f.Area > 0.5 * big]     # the main faces, not bevels
+    if faces is None:
+        centre = solid.CenterOfMass
+        rest, ordered = list(flat), []
+        while rest:
+            f = rest.pop(0)
+            n = f.CenterOfMass - centre
+            opp = min(rest, key=lambda g: (g.CenterOfMass - centre).normalize().dot(App.Vector(n).normalize())) if rest else None
+            ordered.append(f)
+            if opp is not None:
+                rest.remove(opp)
+                ordered.append(opp)
+        # pair i with n + 1 - i
+        m = len(ordered)
+        order = [None] * m
+        for k in range(m // 2):
+            order[k] = ordered[2 * k]
+            order[m - 1 - k] = ordered[2 * k + 1]
+        if m % 2:
+            order[m // 2] = ordered[-1]
+        flat = order
+    cuts = []
+    for f, lab in zip(flat, labels):
+        if lab is None or str(lab) == '':
+            continue
+        c = f.CenterOfMass
+        n = f.normalAt(*f.Surface.parameter(c))
+        if (c - solid.CenterOfMass).dot(n) < 0:
+            n = n * -1
+        up = (f.Vertexes[0].Point - c)
+        up = (up - n * up.dot(n)).normalize()
+        right = up.cross(n).normalize()
+        t = text_solid(lab, height, depth + 0.5, font)
+        m = App.Matrix(right.x, up.x, n.x, 0, right.y, up.y, n.y, 0, right.z, up.z, n.z, 0, 0, 0, 0, 1)
+        t = t.transformGeometry(m)
+        offset = (n * 0.0) if raised else (n * -depth)
+        t.translate(c + offset)
+        cuts.append(t)
+    if not cuts:
+        return solid
+    tool = cuts[0].multiFuse(cuts[1:]) if len(cuts) > 1 else cuts[0]
+    out = solid.fuse(tool) if raised else solid.cut(tool)
+    out = out.removeSplitter()
+    return out.Solids[0] if len(out.Solids) == 1 else out
+
+
 def _safe_edge_op(shape, kind, size, edges=None, *rest, **kw):
     """Stands in for shape.makeFillet / shape.makeChamfer in the model script. These often fail, or hang,
     on awkward edges, so: only straight and circular edges are used, edges that fail are skipped one by
@@ -900,6 +1247,8 @@ def _safe_edge_op(shape, kind, size, edges=None, *rest, **kw):
     notes = _INFO.setdefault('notes', [])
     if not hasattr(shape, kind) or shape.isNull():
         return shape
+    if shape.ShapeType == 'Compound' and len(shape.Solids) == 1:
+        shape = shape.Solids[0]
     if edges is None:
         edges = list(shape.Edges)
     edges = list(edges) if isinstance(edges, (list, tuple)) else [edges]
@@ -912,7 +1261,7 @@ def _safe_edge_op(shape, kind, size, edges=None, *rest, **kw):
     try:
         out = op(size, simple, *rest, **kw)
         if not out.isNull() and out.isValid():
-            return out
+            return out.Solids[0] if len(out.Solids) == 1 else out
     except Exception:
         pass
     done = shape
@@ -934,7 +1283,7 @@ def _safe_edge_op(shape, kind, size, edges=None, *rest, **kw):
             skipped += 1
     if skipped:
         notes.append('Skipped %s on %d edge(s) where it would not fit.' % (kind[4:].lower(), skipped))
-    return done
+    return done.Solids[0] if len(done.Solids) == 1 else done
 
 
 def _protect(src, path):
@@ -954,6 +1303,163 @@ def _protect(src, path):
     tree = EdgeOps().visit(ast.parse(src, path))
     ast.fix_missing_locations(tree)
     return compile(tree, path, 'exec')
+
+
+def namespace(doc, P):
+    """What a model script sees."""
+    return {'__name__': '__model__', 'App': App, 'FreeCAD': App, 'Part': Part, 'doc': doc, 'P': P, 'math': math,
+            'section': section, 'vessel': vessel, 'profile_solid': profile_solid, 'spiral_solid': spiral_solid,
+            'union': union, 'strut': strut, 'truss': truss, 'revolve_solid': revolve_solid,
+            'polyhedron': polyhedron, 'text_solid': text_solid, 'label_faces': label_faces,
+            '_safe_edge_op': _safe_edge_op}
+
+
+def build(src, P, path='model.py'):
+    """Runs a model script in a hidden scratch document and returns (shape, objects that failed)."""
+    tmp = App.newDocument('SketchCADScratch', hidden=True)
+    try:
+        sheet = tmp.addObject('Spreadsheet::Sheet', 'Params')
+        for i, (k, v) in enumerate(P.items(), start=1):
+            sheet.set('A%d' % i, k)
+            sheet.set('B%d' % i, repr(float(v)))
+            sheet.setAlias('B%d' % i, k)
+        tmp.recompute()
+        ns = namespace(tmp, dict(P))
+        exec(_protect(src, path), ns)
+        tmp.recompute()
+        bad = [o.Label for o in tmp.Objects if 'Invalid' in o.State or 'Error' in o.State]
+        result = ns.get('result')
+        if result is None:
+            raise RuntimeError('The script did not set result to the final object.')
+        shape = (result.Shape if hasattr(result, 'Shape') else result).copy()
+        if shape.ShapeType == 'Compound' and len(shape.Solids) == 1:
+            shape = shape.Solids[0]
+        return shape, bad
+    finally:
+        App.closeDocument(tmp.Name)
+'''
+
+_FEATURE = r'''"""SketchCAD parametric part: rebuilds its shape from its script whenever the Params spreadsheet changes.
+Written by SketchCAD's runner; do not edit."""
+import FreeCAD as App
+import sketchcad_lib
+
+
+class SketchCADPart:
+    def __init__(self, obj):
+        obj.Proxy = self
+        self.ensure(obj)
+
+    def ensure(self, obj):
+        if not hasattr(obj, 'Script'):
+            obj.addProperty('App::PropertyString', 'Script', 'SketchCAD', 'The script that builds the part')
+        if not hasattr(obj, 'Sheet'):
+            obj.addProperty('App::PropertyLink', 'Sheet', 'SketchCAD', 'The spreadsheet holding the parameters')
+        if not hasattr(obj, 'ParamNames'):
+            obj.addProperty('App::PropertyStringList', 'ParamNames', 'SketchCAD', 'Parameter names (spreadsheet aliases)')
+        if not hasattr(obj, 'AutoExportSTL'):
+            obj.addProperty('App::PropertyBool', 'AutoExportSTL', 'SketchCAD',
+                            'After each rebuild, rewrite the STL next to the saved model')
+            obj.AutoExportSTL = True
+        obj.setEditorMode('Script', 1)
+
+    def onDocumentRestored(self, obj):
+        self.ensure(obj)
+
+    def execute(self, obj):
+        P = {}
+        for k in obj.ParamNames:
+            try:
+                v = obj.Sheet.get(k)
+            except Exception:
+                continue
+            P[k] = float(getattr(v, 'Value', v))
+        shape, bad = sketchcad_lib.build(obj.Script, P)
+        obj.Shape = shape
+        if getattr(obj, 'AutoExportSTL', False) and obj.Document.FileName:
+            try:
+                import os, MeshPart
+                stl = os.path.join(os.path.dirname(obj.Document.FileName), obj.Label + '.stl')
+                s = shape.copy()
+                s.translate(App.Vector(0, 0, -s.BoundBox.ZMin))
+                MeshPart.meshFromShape(Shape=s, LinearDeflection=0.05, AngularDeflection=0.0873,
+                                       Relative=False).write(stl)
+                App.Console.PrintMessage('SketchCAD: updated %s\n' % stl)
+            except Exception as e:
+                App.Console.PrintWarning('SketchCAD: could not write the STL: %s\n' % e)
+
+    def dumps(self):
+        return None
+
+    def loads(self, state):
+        return None
+'''
+
+
+def _install():
+    """Puts the helper library and the parametric part type where FreeCAD finds them (its user Mod folder),
+    so a saved model rebuilds when its parameters change, also after FreeCAD restarts."""
+    mod = os.path.join(App.getUserAppDataDir(), 'Mod', 'SketchCAD')
+    os.makedirs(mod, exist_ok=True)
+    for name, text in (('sketchcad_lib.py', _LIB), ('sketchcad_feature.py', _FEATURE), ('Init.py', '')):
+        p = os.path.join(mod, name)
+        old = open(p, encoding='utf-8').read() if os.path.exists(p) else None
+        if old != text:
+            with open(p, 'w', encoding='utf-8') as f:
+                f.write(text)
+    if mod not in sys.path:
+        sys.path.insert(0, mod)
+    import sketchcad_lib, sketchcad_feature
+    importlib.reload(sketchcad_lib)
+    importlib.reload(sketchcad_feature)
+    return sketchcad_lib, sketchcad_feature
+
+
+_lib, _feat = _install()
+_INFO = _lib._INFO
+_axis_angle = _lib._axis_angle
+
+
+def _stands_up(com, mesh_pts, up):
+    """Whether the part stands without tipping when its `up` axis ('+X', '-Y', ...) points up: the centre
+    of mass must lie over what it rests on. Returns (margin mm, message); margin < 0 means it falls."""
+    axes = {'X': App.Vector(1, 0, 0), 'Y': App.Vector(0, 1, 0), 'Z': App.Vector(0, 0, 1)}
+    u = axes[up[-1].upper()] * (-1 if up.startswith('-') else 1)
+    rot = App.Rotation(*_axis_angle(u, App.Vector(0, 0, 1)))
+    pts = [rot.multVec(App.Vector(*p)) for p in mesh_pts]
+    zmin = min(p.z for p in pts)
+    foot = sorted({(round(p.x, 2), round(p.y, 2)) for p in pts if p.z < zmin + 0.5})
+    com = rot.multVec(com)
+    if len(foot) < 3:
+        return -1.0, ('Stood with %s up it rests on a point or an edge, so it would fall over. Whatever it stands on '
+                      '(the frame edge and the stand foot or ribs) must all reach the same lowest level along that '
+                      'axis, spread out in two directions, like the tested photo frame example.' % up)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower, upper = [], []
+    for p in foot:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(foot):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 3:
+        return -1.0, ('Stood with %s up it rests on a single line, so it would fall over: the stand does not reach '
+                      'the table. Make the stand foot reach the same lowest level as the bottom edge, well behind it.' % up)
+    margin = float('inf')
+    for i in range(len(hull)):
+        a, b = hull[i], hull[(i + 1) % len(hull)]
+        L = math.hypot(b[0] - a[0], b[1] - a[1]) or 1.0
+        margin = min(margin, cross(a, b, (com.x, com.y)) / L)
+    if margin < 2.0:
+        return margin, ('Stood with %s up it would tip over: its centre of mass is %.1f mm %s the edge of what '
+                        'it stands on. Give it a wider or deeper base, or a stand that reaches the table.'
+                        % (up, abs(margin), 'outside' if margin < 0 else 'inside'))
+    return margin, ''
 
 
 def _render_preview(shape, path):
@@ -1031,21 +1537,21 @@ def _run():
         path = os.path.join(OUT_DIR, 'model.py')
         with open(path, encoding='utf-8') as f:
             src = f.read()
-        ns = {'__name__': '__model__', 'App': App, 'FreeCAD': App, 'Part': Part,
-              'doc': doc, 'P': P, 'math': math, 'section': section, 'vessel': vessel,
-              'profile_solid': profile_solid, 'spiral_solid': spiral_solid, 'union': union,
-              'strut': strut, 'truss': truss}
-        ns['_safe_edge_op'] = _safe_edge_op
-        exec(_protect(src, path), ns)
-        doc.recompute()
-
-        bad = [o.Label for o in doc.Objects if 'Invalid' in o.State or 'Error' in o.State]
+        _INFO.clear()
+        shape, bad = _lib.build(src, P, path)
         if bad:
             rep['problems'].append('These objects failed to recompute: ' + ', '.join(bad))
-        result = ns.get('result')
-        if result is None:
-            raise RuntimeError('The script did not set result to the final object.')
-        shape = result.Shape if hasattr(result, 'Shape') else result
+        # The saved model is ONE parametric part that reruns the script when the Params sheet changes.
+        part = doc.addObject('Part::FeaturePython', 'Part')
+        part.Label = NAME
+        _feat.SketchCADPart(part)
+        part.Script = src
+        part.Sheet = sheet
+        part.ParamNames = list(P.keys())
+        part.Shape = shape
+        part.purgeTouched()
+        if shape.ShapeType == 'Compound' and len(shape.Solids) == 1:
+            shape = shape.Solids[0]      # a one-solid compound: use the solid (compounds have no centre of mass)
         if shape.isNull() or not shape.Solids:
             what = 'nothing' if shape.isNull() else '%s with %d faces, %d shells, 0 solids' % (
                 shape.ShapeType, len(shape.Faces), len(shape.Shells))
@@ -1093,6 +1599,17 @@ def _run():
                     bed += a
                 else:
                     over += a
+        use_file = os.path.join(OUT_DIR, 'use.json')
+        if os.path.exists(use_file):
+            up = json.load(open(use_file, encoding='utf-8')).get('up')
+            if up:
+                sol = shape.Solids
+                vol = sum(x.Volume for x in sol) or 1.0
+                com = sum((x.CenterOfMass * (x.Volume / vol) for x in sol), App.Vector()) + App.Vector(0, 0, -bb.ZMin)
+                margin, msg = _stands_up(com, [(q.x, q.y, q.z) for q in mesh.Points], up)
+                rep['stands_margin_mm'] = round(margin, 1)
+                if msg:
+                    rep['problems'].append(msg)
         rep['overhang_area_mm2'] = round(over, 1)
         rep['overhang_percent'] = round(100.0 * over / total, 2) if total else 0.0
         rep['bed_contact_mm2'] = round(bed, 1)
@@ -1149,6 +1666,15 @@ final class Pipeline: ObservableObject {
     @Published var fcstd: URL?
     @Published var stl: URL?
     @Published var dropTargeted = false
+    @Published var planImage: NSImage?
+    @Published var planSummary = ""
+    private var approval: CheckedContinuation<Bool, Never>?
+
+    /// The answer to "Check the planned cross-section".
+    func answerPlan(_ ok: Bool) {
+        approval?.resume(returning: ok)
+        approval = nil
+    }
 
     private var task: Task<Void, Never>?
 
@@ -1186,7 +1712,10 @@ final class Pipeline: ObservableObject {
         task = Task { await run() }
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        task?.cancel()
+        answerPlan(false)
+    }
 
     private func say(_ line: String) {
         let stamp = Date().formatted(date: .omitted, time: .standard)
@@ -1240,13 +1769,48 @@ final class Pipeline: ObservableObject {
                 userPrompt += "\n\nNo sketch is attached."
             }
             if !name.isEmpty { userPrompt += "\n\nCall the part: \(name)" }
-            status = "Planning…"
-            say("Planning with \(settings.designModel)")
-            let planText = try await ollama.chat(model: settings.designModel, system: Prompts.designer(settings),
-                                                 user: userPrompt, json: true, think: settings.designThink)
-            try Task.checkCancellation()
             let fallback = name.isEmpty ? "Part" : name
-            var plan = try Plan.parse(planText, fallbackName: fallback)
+            var plan: Plan! = nil
+            var planNote = ""
+            for planTry in 1...max(1, settings.maxPlans) {
+                status = "Planning…"
+                say("Planning with \(settings.designModel)" + (planTry > 1 ? " (plan \(planTry))" : ""))
+                let planText: String
+                do {
+                    planText = try await ollama.chat(model: settings.designModel, system: Prompts.designer(settings),
+                                                     user: userPrompt + planNote, json: true, think: settings.designThink,
+                                                     timeout: 600)
+                } catch is CancellationError { throw CancellationError() }
+                catch { say("Planning failed (\(error.localizedDescription))."); continue }
+                try Task.checkCancellation()
+                guard let candidate = try? Plan.parse(planText, fallbackName: fallback) else {
+                    say("That plan couldn't be read."); continue
+                }
+                let issues = candidate.profileProblems
+                if !issues.isEmpty {
+                    say("Plan \(planTry)'s cross-section is broken: " + issues.joined(separator: " "))
+                    planNote = "\n\nA previous plan's profile was rejected: " + issues.joined(separator: " ")
+                    continue
+                }
+                if settings.approvePlans, !candidate.profile.isEmpty {
+                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sketchcad-plan.png")
+                    drawProfile(candidate.profile, to: tmp)
+                    planImage = NSImage(contentsOf: tmp)
+                    planSummary = "\(candidate.name): \(candidate.summary)"
+                    status = "Check the planned cross-section"
+                    say("Waiting for you to check the plan's cross-section.")
+                    let ok = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in approval = c }
+                    planImage = nil
+                    try Task.checkCancellation()
+                    if !ok {
+                        planNote = "\n\nThe user rejected a previous plan's cross-section as the wrong shape; make a different, better one."
+                        continue
+                    }
+                }
+                plan = candidate
+                break
+            }
+            guard plan != nil else { throw AppError("No usable plan after \(settings.maxPlans) tries.") }
             let partName = safeFileName(name.isEmpty ? plan.name : name)
             let dir = try makeOutputFolder(partName)
             outDir = dir
@@ -1257,6 +1821,10 @@ final class Pipeline: ObservableObject {
                 try text.write(to: dir.appendingPathComponent("description.txt"), atomically: true, encoding: .utf8)
             }
             if let jpeg = images.first { try jpeg.write(to: dir.appendingPathComponent("sketch.jpg")) }
+            if !plan.profile.isEmpty {
+                drawProfile(plan.profile, to: dir.appendingPathComponent("plan profile.png"))
+                say("The plan's cross-section is drawn in plan profile.png.")
+            }
             if !sketchReading.isEmpty {
                 try sketchReading.write(to: dir.appendingPathComponent("sketch reading.txt"), atomically: true, encoding: .utf8)
             }
@@ -1279,8 +1847,26 @@ final class Pipeline: ObservableObject {
                 if !code.isEmpty {
                     prompt += "\nYour previous script:\n\(code)\n\nWhat needs fixing:\n\(feedback)\n\nReply with the complete corrected script."
                 }
-                let reply = try await ollama.chat(model: settings.codeModel, system: Prompts.coder, user: prompt,
-                                                  think: settings.codeThink)
+                let reply: String
+                do {
+                    reply = try await ollama.chat(model: settings.codeModel, system: Prompts.coder, user: prompt,
+                                                  think: settings.codeThink, maxTokens: settings.codeMaxTokens,
+                                                  timeout: settings.codeTimeoutSeconds)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // An empty reply usually means the model spent all its tokens thinking: ask again without thinking.
+                    if settings.codeThink != false, let quick = try? await ollama.chat(
+                        model: settings.codeModel, system: Prompts.coder, user: prompt, think: false,
+                        maxTokens: settings.codeMaxTokens, timeout: settings.codeTimeoutSeconds) {
+                        say("It ran out of room thinking, so it answered again without thinking.")
+                        reply = quick
+                    } else {
+                        // A stuck or runaway reply costs this attempt, not the whole run.
+                        say("No usable script this time (\(error.localizedDescription)); trying again.")
+                        continue
+                    }
+                }
                 code = stripFences(reply)
 
                 status = "FreeCAD is building the model (attempt \(attempt))…"
@@ -1418,6 +2004,9 @@ final class Pipeline: ObservableObject {
         try FileManager.default.createDirectory(at: attemptDir, withIntermediateDirectories: true)
         try code.write(to: attemptDir.appendingPathComponent("model.py"), atomically: true, encoding: .utf8)
         try plan.paramsJSON.write(to: attemptDir.appendingPathComponent("params.json"), atomically: true, encoding: .utf8)
+        if let up = plan.inUseUp {
+            try "{\"up\": \"\(up)\"}\n".write(to: attemptDir.appendingPathComponent("use.json"), atomically: true, encoding: .utf8)
+        }
         let runPath = attemptDir.appendingPathComponent("run.py")
         try Runner.script(outDir: attemptDir, name: partName, settings: settings)
             .write(to: runPath, atomically: true, encoding: .utf8)
@@ -1484,13 +2073,16 @@ final class Pipeline: ObservableObject {
     }
 
     /// Opens the finished model in the running FreeCAD, if its MCP bridge is on. Never fatal.
-    private func showInFreeCAD(_ file: URL, settings: Settings) async {
-        guard let url = URL(string: settings.freecadBridgeURL) else { return }
+    @discardableResult
+    private func showInFreeCAD(_ file: URL, settings: Settings, quiet: Bool = false) async -> Bool {
+        guard let url = URL(string: settings.freecadBridgeURL) else { return false }
         do {
             let b = FreeCADBridge(url: url)
             try await b.connect()
             let code = """
-                d = App.openDocument(r'\(file.path)')
+                p = r'\(file.path)'
+                d = next((x for x in App.listDocuments().values() if x.FileName == p), None) or App.openDocument(p)
+                App.setActiveDocument(d.Name)
                 try:
                     import FreeCADGui
                     FreeCADGui.ActiveDocument.ActiveView.viewIsometric()
@@ -1499,9 +2091,21 @@ final class Pipeline: ObservableObject {
                     pass
                 """
             _ = try await b.run(code: code, timeout: 20)
-            say("Opened in FreeCAD.")
+            if !quiet { say("Opened in FreeCAD.") }
+            return true
         } catch {
-            say("Saved, but couldn't open it in FreeCAD (is the MCP Bridge on?). Use Open in FreeCAD.")
+            if !quiet { say("Saved, but couldn't open it in FreeCAD (is the MCP Bridge on?). Use Open in FreeCAD.") }
+            return false
+        }
+    }
+
+    /// The Open in FreeCAD button: into the FreeCAD that's already running when its bridge answers,
+    /// so a second copy of FreeCAD isn't started (two copies fight over the bridge's port).
+    func openInFreeCAD(_ file: URL) {
+        Task {
+            let settings = Settings.load(from: Paths.settings)
+            if await showInFreeCAD(file, settings: settings, quiet: true) { return }
+            NSWorkspace.shared.open(file)
         }
     }
 
@@ -1547,6 +2151,42 @@ final class Pipeline: ObservableObject {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+}
+
+/// Draws a round part's planned cross-section, mirrored about its axis, so the plan can be checked by eye.
+func drawProfile(_ pts: [(Double, Double)], to url: URL) {
+    let W = 900.0, H = 600.0, m = 50.0
+    let maxR = max(pts.map { $0.0 }.max() ?? 1, 1)
+    let minZ = min(pts.map { $0.1 }.min() ?? 0, 0)
+    let maxZ = max(pts.map { $0.1 }.max() ?? 1, minZ + 1)
+    let scale = min((W - 2 * m) / (2 * maxR), (H - 2 * m) / (maxZ - minZ))
+    guard let ctx = CGContext(data: nil, width: Int(W), height: Int(H), bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+    func pt(_ r: Double, _ z: Double) -> CGPoint { CGPoint(x: W / 2 + r * scale, y: m + (z - minZ) * scale) }
+    ctx.setStrokeColor(CGColor(gray: 0.6, alpha: 1))
+    ctx.setLineDash(phase: 0, lengths: [6, 4])
+    ctx.move(to: pt(0, minZ - 5)); ctx.addLine(to: pt(0, maxZ + 5)); ctx.strokePath()
+    ctx.setLineDash(phase: 0, lengths: [])
+    // The drawn half (right) is what gets spun 360 degrees; the left is only a faint mirror for reading the shape.
+    for sign in [-1.0, 1.0] {
+        let faint = sign < 0
+        ctx.beginPath()
+        for (i, p) in pts.enumerated() {
+            let q = pt(sign * p.0, p.1)
+            if i == 0 { ctx.move(to: q) } else { ctx.addLine(to: q) }
+        }
+        ctx.closePath()
+        ctx.setFillColor(CGColor(red: 0.55, green: 0.68, blue: 0.9, alpha: faint ? 0.25 : 1))
+        ctx.setStrokeColor(CGColor(red: 0.1, green: 0.2, blue: 0.4, alpha: faint ? 0.3 : 1))
+        ctx.setLineWidth(faint ? 1 : 2)
+        ctx.drawPath(using: .fillStroke)
+    }
+    guard let img = ctx.makeImage(),
+          let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else { return }
+    try? png.write(to: url)
 }
 
 func stripFences(_ s: String) -> String {
@@ -1646,6 +2286,20 @@ struct ContentView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 Text(p.status).font(.headline)
+                if let img = p.planImage {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(p.planSummary).font(.callout)
+                        Text("The planned half cross-section (solid, right of the centre line) is spun 360 degrees around it. The faint left half is only a mirror, to show the whole shape.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Image(nsImage: img).resizable().scaledToFit().frame(maxHeight: 320)
+                        HStack {
+                            Button("Build this") { p.answerPlan(true) }.buttonStyle(.borderedProminent)
+                            Button("Try another plan") { p.answerPlan(false) }
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
+                }
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
@@ -1663,7 +2317,7 @@ struct ContentView: View {
                     }
                 }
                 HStack {
-                    if let f = p.fcstd { Button("Open in FreeCAD") { NSWorkspace.shared.open(f) } }
+                    if let f = p.fcstd { Button("Open in FreeCAD") { p.openInFreeCAD(f) } }
                     if let s = p.stl { Button("Open STL") { NSWorkspace.shared.open(s) } }
                     if let d = p.outDir { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([d]) } }
                     Spacer()

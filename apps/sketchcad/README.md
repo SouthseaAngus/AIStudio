@@ -44,7 +44,7 @@ Each run is saved in `Output/YYYY/MM/YYYY-MM-DD <Name> CAD/`:
 
 | File | What it is |
 |---|---|
-| `<Name>.FCStd` | The parametric model. Edit the `Params` spreadsheet in FreeCAD to change sizes. |
+| `<Name>.FCStd` | The parametric model: one part that rebuilds from its script whenever you change a value in the `Params` spreadsheet. Needs the SketchCAD folder that the first build puts in FreeCAD's Mod folder; restart FreeCAD once after the first build. |
 | `<Name>.stl` | Ready to slice in Creality Print. It sits on the bed at Z = 0. |
 | `plan.md`, `plan.json` | The build plan, including the assumptions made. |
 | `model.py` | The FreeCAD script that built the kept version. |
@@ -61,7 +61,7 @@ The first run creates `settings.json` next to the app. **Settings** in the app o
 |---|---|---|
 | `visionModel` | `gemma4:26b` | Reads the sketch. Must accept images. |
 | `designModel` | `gpt-oss:120b` | Writes the build plan. |
-| `codeModel` | `gpt-oss:120b` | Writes much better FreeCAD scripts than `gemma4:26b`, but is slower. To use a non-thinking model instead, also set `codeThink` to `false`. |
+| `codeModel` | `qwen3.8:27b` | Won a bake-off against `gpt-oss:120b` and `qwen3-coder-next` on a vase, a bookend and a bridge (Output/sketchcad-bench). |
 | `visionThink`, `designThink`, `codeThink` | `false`, `null`, `null` | `false` stops a thinking model using up its reply. `null` sends nothing; it's needed for `gpt-oss`, which can't turn thinking off. |
 | `freecadBridgeURL` | `http://127.0.0.1:39280/mcp` | The FreeCAD MCP Bridge. |
 | `freecadCmd` | `/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd` | The headless FreeCAD that builds each attempt. If it isn't there, any FreeCAD app in Applications is searched. |
