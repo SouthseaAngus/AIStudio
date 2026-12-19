@@ -417,6 +417,10 @@ enum Prompts {
           plate as wide as the base, strong enough to hold books; a thin post is wrong)
         - parts look broken, floating or randomly placed
         Ignore colour, shading, rendering quality and small details.
+        The model is shown as laid out for PRINTING, not in use: it may lie flat or face down, and things that
+        stand up in use (frames, signs, bookends) are shown lying down. It may be several separate pieces side
+        by side (e.g. a frame and its back panel): that is on purpose, not a fault. Before calling a feature
+        missing, look for it in every view; if unsure, it matches.
         Reply with JSON: {"matches": true or false, "problems": ["specific, buildable fix", ...]}.
         Each problem says what is wrong and what to build instead, with rough sizes.
         """
@@ -503,9 +507,20 @@ enum Prompts {
           and X-bracing across the top (about 70 mm high in 00 so trains fit through). A sketch or photo
           decides which. Span = the stated length.
         - Orientation words: landscape = wider than tall, portrait = taller than wide (a 10 x 15 cm photo in
-          landscape is 150 mm wide and 100 mm high). A free-standing photo frame needs a slot the photo slides
-          into, a front window slightly smaller than the photo, and a stand that reaches the table so it stands
-          up; print it face down, with the stand ribs on the back over the side borders, and in_use_up "+Y".
+          landscape is 150 mm wide and 100 mm high). A free-standing photo frame is TWO printed pieces, both printed
+          face down with nothing overhanging: (1) the frame: a front plate with a window slightly smaller than
+          the photo, a raised rim round a pocket that takes the photo plus the back panel, a finger notch in the
+          top of the rim, and two stand ribs on the back over the side borders that reach the table; (2) a flat
+          back panel that presses into the pocket behind the photo. in_use_up "+Y". Never a closed-in slot or a
+          solid back bridging over the photo. It is built by the tested photo_frame() helper, so the plan's
+          parameters are exactly: photo_width, photo_height (portrait = taller than wide), border, lip,
+          stand_angle (degrees to the table, 90 = upright), fit, back_thickness; nothing else.
+        - Use the shape the thing really has: balls, heads, snowballs and beads are SPHERES (often overlapping),
+          rings are tori, carrots and spikes are cones; never stand in cylinders for round things.
+        - Scale models: a scale of 1:N means every real size divided by N. A 00 (1:76.2) snowman 2 m tall with
+          its hat is about 26 mm; a person 1.75 m is 23 mm. Figures and ornaments are solid: no wall_thickness.
+        - No spiky points: stands, ribs, fins and wedges get rounded tips (every acute outside edge of the
+          finished part, sharper than a right angle, gets a 2 mm fillet automatically); never leave a knife-edge or needle point.
         - Dice (d4, d6, d8, d10, d12, d20): a SOLID regular polyhedron, never hollow (it must roll fairly),
           with lightly bevelled edges and the numbers engraved 0.5 to 0.8 mm deep, about a third of the edge
           length tall. Pips only on a d6: they don't fit on a triangle. Parameters: edge_length, bevel,
@@ -521,38 +536,48 @@ enum Prompts {
     }
 
     static let coder = codeInstructions
+        .replacingOccurrences(of: "<<EXAMPLE5>>", with: workedExample5)
         .replacingOccurrences(of: "<<EXAMPLE4>>", with: workedExample4)
         .replacingOccurrences(of: "<<EXAMPLE3>>", with: workedExample3)
         .replacingOccurrences(of: "<<EXAMPLE2>>", with: workedExample2)
         .replacingOccurrences(of: "<<EXAMPLE>>", with: workedExample)
 
+    static let workedExample5 = #"""
+            # Layout: Z up, snowman centred on the Z axis, facing -Y. Base flattened onto the bed at z = 0.
+            # Three overlapping spheres (each overlaps the one below by about a fifth of its diameter),
+            # a top hat, a carrot nose, coal eyes and a scarf.
+            V = App.Vector
+            r1, r2, r3 = P['base_radius'], P['body_radius'], P['head_radius']
+            flat = P['base_flat']                              # how much of the bottom ball is sliced off to stand flat
+            c1 = r1 - flat
+            c2 = c1 + r1 + r2 - 0.4 * r2                       # centres stacked with overlap
+            c3 = c2 + r2 + r3 - 0.4 * r3
+            balls = [Part.makeSphere(r1, V(0, 0, c1)), Part.makeSphere(r2, V(0, 0, c2)), Part.makeSphere(r3, V(0, 0, c3))]
+            body = union(balls).common(Part.makeBox(4 * r1, 4 * r1, 10 * r1, V(-2 * r1, -2 * r1, 0)))   # flat bottom
+
+            top = c3 + r3 * 0.85                                # hat sits a little down on the head
+            hat = union(Part.makeCylinder(P['hat_brim_radius'], P['hat_brim'], V(0, 0, top - 0.3)),
+                        Part.makeCylinder(P['hat_crown_radius'], P['hat_height'], V(0, 0, top)))
+            nose = Part.makeCone(P['nose_radius'], 0.1, P['nose_length'], V(0, -r3 + 0.3, c3), V(0, -1, 0))
+            eyes = [Part.makeSphere(P['eye_radius'], V(sx * r3 * 0.38, -r3 * 0.88, c3 + r3 * 0.35)) for sx in (-1, 1)]
+            neck = c2 + r2 * 0.72                               # scarf ring where body and head meet
+            scarf = Part.makeTorus(r2 * 0.62, P['scarf_thickness'], V(0, 0, neck))
+            tail = Part.makeBox(P['scarf_thickness'] * 1.6, P['scarf_thickness'], P['scarf_tail'],
+                                V(r2 * 0.3, -r2 * 0.7, neck - P['scarf_tail']))
+            f = doc.addObject('Part::Feature', 'Snowman')
+            f.Shape = union(body, hat, nose, eyes, scarf, tail)
+            result = f
+"""#
+
     static let workedExample4 = #"""
-            # Layout: printed FACE DOWN. X = width, Y = height when standing (bottom edge at y = 0), Z = depth:
-            # front plate at z = 0 (the bed), then the photo slot, then the back plate, then the stand ribs.
-            # The photo slides into the slot from the top edge. In use: +Y is up; it stands on the y = 0 edge
-            # of the frame and the two ribs.
-            pw, ph = P['photo_width'], P['photo_height']        # landscape: width > height
-            b, lip, gap = P['border'], P['lip'], P['slot_gap']
-            tf, tb = P['front_thickness'], P['back_thickness']
-            W, H = pw + 2 * b, ph + 2 * b
-            z1, z2 = tf, tf + gap                               # the slot sits between z1 and z2
-            win = lambda z0, t: Part.makeBox(pw - 2 * lip, ph - 2 * lip, t + 2, App.Vector(b + lip, b + lip, z0 - 1))
-
-            front = Part.makeBox(W, H, tf).cut(win(0, tf))
-            middle = Part.makeBox(W, H, gap, App.Vector(0, 0, z1)).cut(          # slot: photo-sized, open at the top
-                Part.makeBox(pw + 1, ph + b + 1, gap + 2, App.Vector(b - 0.5, b - 0.5, z1 - 1)))
-            back = Part.makeBox(W, H, tb, App.Vector(0, 0, z2)).cut(win(z2, tb))
-            parts = [front, middle, back]
-
-            # Stand: two triangular ribs on the back, over the side borders (so they're supported when printing),
-            # flat along y = 0 so it stands upright
-            D, Hr, rt = P['stand_depth'], P['stand_height'], P['rib_thickness']
-            zb = z2 + tb
-            for x in ((b - rt) / 2.0, W - (b + rt) / 2.0):
-                parts.append(profile_solid([(0, zb - 0.5), (0, zb + D), (Hr, zb - 0.5)], rt, plane='YZ', offset=x))
-
+            # Two-piece photo frame from the tested helper: the frame (window, pocket, finger notch, stand ribs set
+            # for the stand angle) and the press-in back panel, both laid face down on the bed. Leave the helper's
+            # sizes alone except the ones in P.
             f = doc.addObject('Part::Feature', 'PhotoFrame')
-            f.Shape = union(parts)
+            f.Shape = photo_frame(P['photo_width'], P['photo_height'], border=P.get('border', 15), lip=P.get('lip', 4),
+                                  stand_angle=P.get('stand_angle', 80), fit=P.get('fit', 0.2),
+                                  back_thickness=P.get('back_thickness', 2.4))
+            PIECES = True
             result = f
 """#
 
@@ -718,6 +743,8 @@ enum Prompts {
 
         OTHER PARTS (brackets, bookends, stands, holders, boxes, plaques): build from solids with these
         tested helpers, then join everything with union():
+            photo_frame(photo_width, photo_height, border=15, lip=4, stand_angle=80, fit=0.2, back_thickness=2.4)
+                -> compound [frame, back panel]: the tested two-piece standing photo frame; set PIECES = True.
             profile_solid(points, depth, plane='XZ', offset=0.0, smooth=False)
                 a flat outline extruded into a solid. points are (u, v) corners in order. plane 'XY': u=x, v=y,
                 extruded +Z; 'XZ': u=x, v=z, extruded +Y; 'YZ': u=y, v=z, extruded +X. offset = where the
@@ -770,11 +797,17 @@ enum Prompts {
         deck_cell, deck_bar:
         <<EXAMPLE3>>
 
-        Worked example (tested): a free-standing landscape photo frame, printed face down, photo slides in
-        from the top, stands on its bottom edge and two rib stands (plan in_use_up "+Y"), P keys photo_width,
-        photo_height, border, lip, slot_gap, front_thickness, back_thickness, stand_depth, stand_height,
-        rib_thickness:
+        Worked example (tested): ANY free-standing photo frame, portrait or landscape. Always use the
+        photo_frame() helper exactly like this, never build a frame by hand (set PIECES = True whenever a
+        design prints as separate pieces):
         <<EXAMPLE4>>
+
+        Worked example (tested): a 00-scale snowman from overlapping spheres, with a flattened base, top hat,
+        carrot nose, eyes and scarf, P keys base_radius, body_radius, head_radius, base_flat, hat_brim_radius,
+        hat_brim, hat_crown_radius, hat_height, nose_radius, nose_length, eye_radius, scarf_thickness, scarf_tail:
+        <<EXAMPLE5>>
+        Primitives: Part.makeSphere(r, centre), Part.makeCone(r1, r2, h, base, dir), Part.makeTorus(R, r, centre),
+        Part.makeCylinder(r, h, base, dir), Part.makeBox(l, w, h, corner).
         When the plan has in_use_up, the part must stand on the faces at the low end of that axis.
         Never put backslashes inside f-string braces; build such strings before the f-string.
         """
@@ -925,10 +958,81 @@ def _plane_vec(u, v, plane, off=0.0):
 def _normal(plane):
     return {'XY': App.Vector(0, 0, 1), 'XZ': App.Vector(0, 1, 0), 'YZ': App.Vector(1, 0, 0)}[plane]
 
-def profile_solid(points, depth, plane='XZ', offset=0.0, smooth=False):
+def _round_corners(pts, max_angle, radius):
+    """For each corner of the closed outline pts: None, or (arc start, arc middle, arc end) when it is an
+    outside corner sharper than max_angle degrees, rounded with up to `radius` mm."""
+    n = len(pts)
+    area = sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+    sign = 1.0 if area > 0 else -1.0
+    corners = []
+    for i in range(n):
+        a, o, c = pts[i - 1], pts[i], pts[(i + 1) % n]
+        e1 = (a[0] - o[0], a[1] - o[1]); e2 = (c[0] - o[0], c[1] - o[1])
+        l1, l2 = math.hypot(*e1), math.hypot(*e2)
+        if l1 < 1e-6 or l2 < 1e-6:
+            corners.append(None); continue
+        u1 = (e1[0] / l1, e1[1] / l1); u2 = (e2[0] / l2, e2[1] / l2)
+        ang = math.acos(max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1])))
+        convex = sign * ((o[0] - a[0]) * (c[1] - o[1]) - (o[1] - a[1]) * (c[0] - o[0])) > 0
+        if not convex or math.degrees(ang) >= max_angle or ang < 1e-3:
+            corners.append(None); continue
+        t = math.tan(ang / 2)
+        d = min(radius / t, 0.45 * l1, 0.45 * l2)       # corner to where the arc starts
+        r = d * t
+        bis = (u1[0] + u2[0], u1[1] + u2[1]); bl = math.hypot(*bis); bis = (bis[0] / bl, bis[1] / bl)
+        k = r / math.sin(ang / 2) - r                    # corner to the arc's midpoint
+        corners.append(((o[0] + u1[0] * d, o[1] + u1[1] * d), (o[0] + bis[0] * k, o[1] + bis[1] * k),
+                        (o[0] + u2[0] * d, o[1] + u2[1] * d)))
+    return corners
+
+def _rounded_wire(pts, plane, offset, max_angle, radius):
+    """A closed wire through pts with its spiky outside corners rounded. Each spiky corner is first pushed
+    outward so the rounded tip still reaches where the point was (a stand keeps its full length)."""
+    n = len(pts)
+    first = _round_corners(pts, max_angle, radius)
+    if not any(first):
+        return None
+    # Push each spiky corner outward ALONG one of its edges (an axis-aligned one if it has one, such as the
+    # edge a stand sits on, else the longer), so that edge stays exactly where it was.
+    axes = []
+    for i in range(n):
+        if not first[i]:
+            axes.append(None); continue
+        o, cand = pts[i], []
+        for q in (pts[i - 1], pts[(i + 1) % n]):
+            dx, dy = o[0] - q[0], o[1] - q[1]; L = math.hypot(dx, dy)
+            aligned = abs(dx) < 1e-6 * max(L, 1) or abs(dy) < 1e-6 * max(L, 1)
+            cand.append((aligned, L, (dx / L, dy / L)))
+        axes.append(max(cand)[2])                        # outward along that edge
+    work = list(pts)
+    for _ in range(6):                                   # settle until each rounded tip reaches the old point
+        cs = _round_corners(work, max_angle, radius)
+        for i in range(n):
+            if first[i] and cs[i]:
+                ax, apex = axes[i], cs[i][1]
+                gap = (pts[i][0] - apex[0]) * ax[0] + (pts[i][1] - apex[1]) * ax[1]
+                work[i] = (work[i][0] + ax[0] * gap, work[i][1] + ax[1] * gap)
+    corners = _round_corners(work, max_angle, radius)
+    corners = [cr if first[i] else None for i, cr in enumerate(corners)]
+    V = lambda q: _plane_vec(q[0], q[1], plane, offset)
+    leave = [cr[2] if cr else work[i] for i, cr in enumerate(corners)]
+    arrive = [cr[0] if cr else work[i] for i, cr in enumerate(corners)]
+    edges = []
+    for i in range(n):
+        if corners[i]:
+            p0, pm, p1 = corners[i]
+            edges.append(Part.Arc(V(p0), V(pm), V(p1)).toShape())
+        j = (i + 1) % n
+        if math.hypot(arrive[j][0] - leave[i][0], arrive[j][1] - leave[i][1]) > 1e-6:
+            edges.append(Part.LineSegment(V(leave[i]), V(arrive[j])).toShape())
+    return Part.Wire(Part.__sortEdges__(edges))
+
+def profile_solid(points, depth, plane='XZ', offset=0.0, smooth=False, round_below=0, tip_radius=2.0):
     """A flat profile extruded into a solid. points: (u, v) corners in order, in plane 'XY' (u=x, v=y),
     'XZ' (u=x, v=z) or 'YZ' (u=y, v=z), sitting at `offset` along the third axis and extruded `depth`
-    mm along it (+Z, +Y or +X). smooth=True runs a smooth closed curve through the points instead."""
+    mm along it (+Z, +Y or +X). smooth=True runs a smooth closed curve through the points instead.
+    round_below=N rounds outline corners sharper than N degrees with up to tip_radius mm (off by default:
+    the finished part's spiky edges are filleted anyway)."""
     pts = [(float(u), float(v)) for u, v in points]
     if len(pts) > 1 and abs(pts[0][0] - pts[-1][0]) < 1e-6 and abs(pts[0][1] - pts[-1][1]) < 1e-6:
         pts = pts[:-1]
@@ -939,7 +1043,14 @@ def profile_solid(points, depth, plane='XZ', offset=0.0, smooth=False):
         c = Part.BSplineCurve(); c.interpolate(vs, PeriodicFlag=True)
         wire = Part.Wire(c.toShape())
     else:
-        wire = Part.makePolygon(vs + [vs[0]])
+        wire = None
+        if round_below and tip_radius > 0:
+            try:
+                wire = _rounded_wire(pts, plane, offset, round_below, tip_radius)
+            except Exception:
+                wire = None
+        if wire is None:
+            wire = Part.makePolygon(vs + [vs[0]])
     face = Part.Face(wire)
     if not face.isValid() or face.Area < 1e-6:
         raise ValueError('The profile crosses itself or has no area; check the point order.')
@@ -1308,11 +1419,115 @@ def _protect(src, path):
 def namespace(doc, P):
     """What a model script sees."""
     return {'__name__': '__model__', 'App': App, 'FreeCAD': App, 'Part': Part, 'doc': doc, 'P': P, 'math': math,
-            'section': section, 'vessel': vessel, 'profile_solid': profile_solid, 'spiral_solid': spiral_solid,
+            'section': section, 'vessel': vessel, 'profile_solid': profile_solid, 'photo_frame': photo_frame, 'spiral_solid': spiral_solid,
             'union': union, 'strut': strut, 'truss': truss, 'revolve_solid': revolve_solid,
             'polyhedron': polyhedron, 'text_solid': text_solid, 'label_faces': label_faces,
             '_safe_edge_op': _safe_edge_op}
 
+
+def _edge_angle(shape, e):
+    """Interior angle (degrees) of the solid along a straight edge, or None where it can't be measured
+    or the edge is not an outside corner."""
+    faces = shape.ancestorsOfType(e, Part.Face)
+    if len(faces) != 2 or not isinstance(e.Curve, Part.Line):
+        return None
+    p = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+    ns = []
+    for f in faces:
+        try:
+            u, v = f.Surface.parameter(p)
+            n = f.normalAt(u, v)                    # outward for a properly oriented solid
+        except Exception:
+            return None
+        ns.append(n)
+    s = ns[0] + ns[1]
+    if s.Length < 1e-9:
+        return None                                  # a knife edge folded flat: leave it
+    inward = s * (-1.0 / s.Length)
+    if not shape.isInside(p + inward * 0.02, 1e-4, False):
+        return None                                  # an inside corner (a notch or a joint), not a spike
+    c = max(-1.0, min(1.0, ns[0].dot(ns[1])))
+    return 180.0 - math.degrees(math.acos(c))
+
+def soften_spikes(shape, max_angle=85.0, radius=2.0, max_trim=3.0):
+    """Fillets every outside edge of the FINISHED part whose faces meet at less than max_angle degrees,
+    so stands, fins and wedges end in a rounded tip. Corners where parts join are not touched, because
+    in the finished part they are not sharp. The radius is kept small enough that the fillet trims no
+    more than max_trim mm off the point (a stand keeps its reach), but never under one nozzle width."""
+    try:
+        if shape.ShapeType == 'Compound' and len(shape.Solids) == 1:
+            shape = shape.Solids[0]
+        if len(shape.Solids) != 1:
+            return shape
+        todo = []
+        for e in shape.Edges:
+            a = _edge_angle(shape, e)
+            if a is not None and a < max_angle:
+                half = math.radians(a) / 2.0
+                r = min(radius, max_trim / (1.0 / math.sin(half) - 1.0))
+                todo.append(((e.Vertexes[0].Point, e.Vertexes[-1].Point), max(r, 0.4)))
+        done = 0
+        for (p0, p1), r in todo:
+            match = [x for x in shape.Edges if len(x.Vertexes) == 2 and
+                     ((x.Vertexes[0].Point.isEqual(p0, 1e-5) and x.Vertexes[1].Point.isEqual(p1, 1e-5)) or
+                      (x.Vertexes[0].Point.isEqual(p1, 1e-5) and x.Vertexes[1].Point.isEqual(p0, 1e-5)))]
+            if not match:
+                continue
+            for rr in (r, r / 2.0):
+                try:
+                    out = shape.makeFillet(rr, match[:1])
+                    if out.isValid() and len(out.Solids) == 1:
+                        shape = out; done += 1
+                        break
+                except Exception:
+                    pass
+        if done:
+            App.Console.PrintMessage('SketchCAD: filleted %d spiky edge(s)\n' % done)
+        return shape
+    except Exception as ex:
+        App.Console.PrintWarning('SketchCAD: could not soften spiky edges: %s\n' % ex)
+        return shape
+
+LAST = {}   # facts about the last build: 'pieces' (several printed pieces on purpose), 'up' (stand direction)
+
+def photo_frame(photo_width, photo_height, border=15.0, lip=4.0, front_thickness=2.5, photo_gap=0.6,
+                back_thickness=2.4, fit=0.2, stand_angle=80.0, stand_depth=None, stand_height=None,
+                rib_thickness=5.0, notch_width=20.0, gap=10.0, bed=290.0):
+    """A tested two-piece free-standing photo frame, both pieces laid face down for printing with no
+    overhangs. Returns a compound of [frame, back panel]; set PIECES = True in the script.
+    The frame: front plate with a window `lip` mm smaller than the photo on every side (so the photo can't
+    fall through), a rim round a pocket that takes the photo and the back panel flush, a finger notch in the
+    top of the rim, and two stand ribs over the side borders. The back panel presses into the pocket.
+    stand_angle: the frame's angle to the table in degrees (90 = upright, 80 = leaning back 10 degrees).
+    Layout: X = width, Y = up the frame (bottom edge at y = 0), Z = depth (front face on the bed)."""
+    V = App.Vector
+    pw, ph, b = float(photo_width), float(photo_height), float(border)
+    W, H = pw + 2 * b, ph + 2 * b
+    c = 0.4                                          # clearance round the photo
+    depth = photo_gap + back_thickness               # the pocket: photo + back panel, flush with the rim
+    tf = front_thickness
+    lip = max(2.0, min(lip, b - 1.0, pw / 4.0))
+    front = Part.makeBox(W, H, tf).cut(Part.makeBox(pw - 2 * lip, ph - 2 * lip, tf + 2, V(b + lip, b + lip, -1)))
+    rim = Part.makeBox(W, H, depth, V(0, 0, tf - 0.01)).cut(
+        Part.makeBox(pw + 2 * c, ph + 2 * c, depth + 2, V(b - c, b - c, tf - 1)))
+    nw = min(notch_width, pw / 2.0)
+    rim = rim.cut(Part.makeBox(nw, b + 1, depth + 1, V((W - nw) / 2, H - b - 0.5, tf)))
+    # Stand ribs: their foot lies along the table line. Leaning back by t, the frame rests on its back
+    # bottom edge, and the table rises D*tan(t) along the frame over a depth D behind it.
+    t = math.radians(90.0 - min(90.0, max(60.0, stand_angle)))
+    zb = tf + depth
+    D = float(stand_depth) if stand_depth else max(40.0, 0.35 * H)
+    Hr = float(stand_height) if stand_height else 0.45 * H
+    Hr = max(Hr, D * math.tan(t) + 15.0)
+    rt = min(rib_thickness, b - 2.0)
+    ribs = [profile_solid([(0, zb - 0.5), (D * math.tan(t), zb + D), (Hr, zb - 0.5)], rt, plane='YZ', offset=x)
+            for x in ((b - rt) / 2.0, W - (b + rt) / 2.0)]
+    frame = union(front, rim, ribs)
+    bw, bh = pw + 2 * c - 2 * fit, ph + 2 * c - 2 * fit
+    corner = V(W + gap, 0, 0) if W + gap + bw <= bed else V(0, H + gap, 0)
+    back = Part.makeBox(bw, bh, back_thickness, corner)
+    LAST['up'] = (0.0, math.cos(t), -math.sin(t))    # which way is up when it stands
+    return Part.makeCompound([frame, back])
 
 def build(src, P, path='model.py'):
     """Runs a model script in a hidden scratch document and returns (shape, objects that failed)."""
@@ -1325,6 +1540,7 @@ def build(src, P, path='model.py'):
             sheet.setAlias('B%d' % i, k)
         tmp.recompute()
         ns = namespace(tmp, dict(P))
+        LAST.clear()
         exec(_protect(src, path), ns)
         tmp.recompute()
         bad = [o.Label for o in tmp.Objects if 'Invalid' in o.State or 'Error' in o.State]
@@ -1334,6 +1550,12 @@ def build(src, P, path='model.py'):
         shape = (result.Shape if hasattr(result, 'Shape') else result).copy()
         if shape.ShapeType == 'Compound' and len(shape.Solids) == 1:
             shape = shape.Solids[0]
+        LAST['pieces'] = bool(ns.get('PIECES'))
+        if ns.get('SOFTEN_SPIKES', True):
+            if len(shape.Solids) > 1 and LAST['pieces']:
+                shape = Part.makeCompound([soften_spikes(x) for x in shape.Solids])
+            else:
+                shape = soften_spikes(shape)
         return shape, bad
     finally:
         App.closeDocument(tmp.Name)
@@ -1424,7 +1646,11 @@ def _stands_up(com, mesh_pts, up):
     """Whether the part stands without tipping when its `up` axis ('+X', '-Y', ...) points up: the centre
     of mass must lie over what it rests on. Returns (margin mm, message); margin < 0 means it falls."""
     axes = {'X': App.Vector(1, 0, 0), 'Y': App.Vector(0, 1, 0), 'Z': App.Vector(0, 0, 1)}
-    u = axes[up[-1].upper()] * (-1 if up.startswith('-') else 1)
+    if isinstance(up, (list, tuple)):
+        u = App.Vector(*up); u.normalize()
+        up = 'the frame leaning at its stand angle'
+    else:
+        u = axes[up[-1].upper()] * (-1 if up.startswith('-') else 1)
     rot = App.Rotation(*_axis_angle(u, App.Vector(0, 0, 1)))
     pts = [rot.multVec(App.Vector(*p)) for p in mesh_pts]
     zmin = min(p.z for p in pts)
@@ -1557,7 +1783,17 @@ def _run():
                 shape.ShapeType, len(shape.Faces), len(shape.Shells))
             raise RuntimeError('The final object has no solid geometry (it is %s). Build solids: extrude a '
                                'Part.Face, use profile_solid(), or wrap a closed shell with Part.Solid(shell).' % what)
-        if len(shape.Solids) > 1:
+        pieces = bool(getattr(_lib, 'LAST', {}).get('pieces'))
+        if pieces and len(shape.Solids) > 1:
+            rep['pieces'] = len(shape.Solids)
+            for i, x in enumerate(shape.Solids):
+                for y in shape.Solids[i + 1:]:
+                    try:
+                        if x.common(y).Volume > 1.0:
+                            rep['problems'].append('Two of the printed pieces overlap on the bed; lay them apart.')
+                    except Exception:
+                        pass
+        elif len(shape.Solids) > 1:
             solids = sorted(shape.Solids, key=lambda x: x.Volume, reverse=True)
             if sum(x.Volume for x in solids[1:]) < 0.01 * solids[0].Volume:
                 rep['warnings'].append('Dropped %d tiny loose fragment(s).' % (len(solids) - 1))
@@ -1602,11 +1838,19 @@ def _run():
         use_file = os.path.join(OUT_DIR, 'use.json')
         if os.path.exists(use_file):
             up = json.load(open(use_file, encoding='utf-8')).get('up')
+            if getattr(_lib, 'LAST', {}).get('up'):
+                up = list(_lib.LAST['up'])
             if up:
                 sol = shape.Solids
+                pts_mesh = mesh
+                if pieces and len(sol) > 1:      # the piece that stands is the biggest one (the frame)
+                    sol = [max(sol, key=lambda x: x.Volume)]
+                    pts_mesh = MeshPart.meshFromShape(Shape=sol[0], LinearDeflection=0.1,
+                                                      AngularDeflection=0.0873, Relative=False)
+                    pts_mesh.translate(0, 0, -bb.ZMin)
                 vol = sum(x.Volume for x in sol) or 1.0
                 com = sum((x.CenterOfMass * (x.Volume / vol) for x in sol), App.Vector()) + App.Vector(0, 0, -bb.ZMin)
-                margin, msg = _stands_up(com, [(q.x, q.y, q.z) for q in mesh.Points], up)
+                margin, msg = _stands_up(com, [(q.x, q.y, q.z) for q in pts_mesh.Points], up)
                 rep['stands_margin_mm'] = round(margin, 1)
                 if msg:
                     rep['problems'].append(msg)
@@ -2198,7 +2442,38 @@ func stripFences(_ s: String) -> String {
        !firstLine.contains(" "), !firstLine.contains("(") {
         block = String(block.dropFirst(firstLine.count))   // drop the language tag, e.g. "python"
     }
-    return block.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimRepeats(block.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+/// Models sometimes get stuck repeating their last few lines hundreds of times. Keep one copy.
+func trimRepeats(_ s: String) -> String {
+    var lines = s.components(separatedBy: "\n")
+    // Without thinking, the model sometimes drifts into tags like "</result>" and starts the script again.
+    // No line of Python starts with "<", so the script ends at the first such line.
+    if let cut = lines.firstIndex(where: { l in
+        let t = l.trimmingCharacters(in: .whitespaces)
+        guard t.hasPrefix("<"), t.count > 1 else { return false }
+        let c = t[t.index(after: t.startIndex)]
+        return c == "/" || c.isLetter || c == "|"
+    }), cut > 0 {
+        lines = Array(lines[..<cut])
+    }
+    // A reply cut off mid-repeat ends with half a line ("result ="): drop it if it starts an earlier line.
+    if let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty, lines.count > 1,
+       lines.dropLast().suffix(8).contains(where: { $0.trimmingCharacters(in: .whitespaces) != last
+                                                    && $0.trimmingCharacters(in: .whitespaces).hasPrefix(last) }) {
+        lines.removeLast()
+    }
+    for period in 1...4 {
+        while lines.count >= period * 3 {
+            let n = lines.count
+            let tail = Array(lines[(n - period)...])
+            let prev = Array(lines[(n - 2 * period)..<(n - period)])
+            guard tail == prev, tail.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else { break }
+            lines.removeLast(period)
+        }
+    }
+    return lines.joined(separator: "\n")
 }
 
 /// The sketch as a JPEG no larger than 1536 px, on white (sketches often have transparent backgrounds).
